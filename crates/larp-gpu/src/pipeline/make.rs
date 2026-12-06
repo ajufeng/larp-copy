@@ -4435,6 +4435,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
