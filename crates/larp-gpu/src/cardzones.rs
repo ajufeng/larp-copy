@@ -410,6 +410,26 @@ thread_local! {
 /// Layers whose runs were read, or will not be: their timestamps are
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+/// Maximum number of spare [`Layer`] objects retained for reuse.
+const MAX_SPARE_LAYERS: usize = 32;
+
+fn cap_spare_extend<T>(spare: &mut Vec<T>, incoming: Vec<T>) -> Vec<T> {
+    let room = MAX_SPARE_LAYERS.saturating_sub(spare.len());
+    let mut iter = incoming.into_iter();
+    spare.extend(iter.by_ref().take(room));
+    iter.collect()
+}
+
+fn return_spare(layers: Vec<Layer>) {
+    if layers.is_empty() {
+        return;
+    }
+    let excess = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        cap_spare_extend(&mut spare, layers)
+    };
+    drop(excess);
+}
 
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
@@ -679,7 +699,7 @@ pub(crate) fn layers_unread() {
     }
     SENT.take();
     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
+    return_spare(layers);
 }
 
 /// As a flight lands, before its title list of place `run` in the order
@@ -695,7 +715,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     for layer in &done {
         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
     }
-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
+    return_spare(done);
 }
 
 /// A host queue's row in the profiler, and when the profiler was last told
@@ -1486,5 +1506,21 @@ mod phase_tests {
         let expected_ticks = ITERS * (530 - 100);
         assert_eq!(total_mark_ticks, expected_ticks);
         assert_eq!(total_phase_ticks, expected_ticks);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn return_spare_caps_retained_layers_at_max() {
+        let mut spare = Vec::new();
+        let excess = cap_spare_extend(&mut spare, (0..MAX_SPARE_LAYERS + 12).collect());
+        assert_eq!(spare.len(), MAX_SPARE_LAYERS);
+        assert_eq!(excess.len(), 12);
+        let more_excess = cap_spare_extend(&mut spare, vec![99, 100]);
+        assert_eq!(spare.len(), MAX_SPARE_LAYERS);
+        assert_eq!(more_excess, vec![99, 100]);
     }
 }
