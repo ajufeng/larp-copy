@@ -291,6 +291,8 @@ struct State {
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
     by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// Reused results of system-range lookups; callers return the buffer after use.
+    meeting_scratch: Vec<u64>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
@@ -337,15 +339,46 @@ impl State {
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
-    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
-        let mut found = Vec::new();
+    fn meeting(&mut self, a: usize, b: usize) -> Vec<u64> {
+        let mut found = std::mem::take(&mut self.meeting_scratch);
+        found.clear();
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
-            let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            let Some(there) = self.by_system.get(&part) else {
+                continue;
+            };
+            found.extend(
+                there
+                    .iter()
+                    .copied()
+                    .filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))),
+            );
         }
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// Returns a completed lookup buffer for reuse by the next range query.
+    fn recycle_meeting(&mut self, mut found: Vec<u64>) {
+        found.clear();
+        self.meeting_scratch = found;
+    }
+
+    /// Whether any live piece's system range meets `[a, b)` without building a result vector.
+    #[cfg(feature = "diagnostics")]
+    fn meets(&self, a: usize, b: usize) -> bool {
+        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+            let Some(there) = self.by_system.get(&part) else {
+                continue;
+            };
+            if there
+                .iter()
+                .any(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b)))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// What waited for submissions that have now finished is free again.
@@ -714,6 +747,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
+        s.recycle_meeting(meeting);
         let Some((slot, offset, span)) = s.room(plen) else {
             add(REFUSED, 1);
             return None;
@@ -889,20 +923,24 @@ pub(crate) fn filled(system: usize, len: usize) {
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        let mut found = Vec::with_capacity(meeting.len());
+        for address in meeting.iter().copied() {
+            let Some(p) = s.pieces.get_mut(&address) else {
+                continue;
+            };
+            #[cfg(feature = "diagnostics")]
+            if p.bound {
+                add(FILLED_BOUND, 1);
+                p.bound = false;
+            }
+            let from = a.max(p.system);
+            let to = b.min(p.system + p.used);
+            if to > from {
+                found.push((address, p.id, from, to - from, (from - p.system) as u64));
+            }
+        }
+        s.recycle_meeting(meeting);
+        found
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
@@ -922,10 +960,12 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    let meeting = s.meeting(system, system + len.max(1));
+    for address in meeting.iter().copied() {
         s.release(address);
         add(RELEASED, 1);
     }
+    s.recycle_meeting(meeting);
 }
 
 /// The host copy object of the buffer that holds `address`, a piece's
@@ -1106,7 +1146,9 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state()
+        .as_ref()
+        .is_some_and(|s| s.meets(at, at + len.max(1)));
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -1548,5 +1590,55 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod meeting_scratch_tests {
+    use super::State;
+
+    #[test]
+    fn meeting_scratch_reuses_capacity_and_deduplicates_cross_bucket_pieces() {
+        use super::{Kind, Piece, REACH};
+
+        let mut state = State::default();
+        let address = 0x1000;
+        let system = REACH - 128;
+        let used = 256;
+        state.pieces.insert(
+            address,
+            Piece {
+                id: 1,
+                slot: 0,
+                offset: 0,
+                len: used as u64,
+                system,
+                used,
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        state.by_system.entry(0).or_default().push(address);
+        state.by_system.entry(1).or_default().push(address);
+
+        let found = state.meeting(system, system + used);
+        assert_eq!(found, vec![address]);
+        #[cfg(feature = "diagnostics")]
+        {
+            assert!(state.meets(system, system + used));
+            assert!(!state.meets(system + used, system + used + 1));
+        }
+        let capacity = found.capacity();
+
+        state.recycle_meeting(found);
+        let found = state.meeting(system, system + used);
+        assert_eq!(found, vec![address]);
+        assert!(found.capacity() >= capacity);
+        state.recycle_meeting(found);
     }
 }
