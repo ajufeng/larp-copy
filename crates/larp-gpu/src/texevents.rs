@@ -1319,10 +1319,11 @@ enum Reader {
 /// `MAX_RETAINED_READ * worker_count`).
 const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
 
+/// Drops oversized per-thread scratch allocations deterministically so
+/// retained capacity never depends on allocator `shrink_to` behavior.
 fn shrink_read_scratch(read: &mut Vec<u8>) {
     if read.capacity() > MAX_RETAINED_READ {
-        read.clear();
-        read.shrink_to(MAX_RETAINED_READ);
+        *read = Vec::new();
     }
 }
 
@@ -3786,11 +3787,19 @@ mod scratch_cache_tests {
         small.resize(64 * 1024, 0);
         shrink_read_scratch(&mut small);
         assert_eq!(small.len(), 64 * 1024);
+        assert!(small.capacity() <= MAX_RETAINED_READ);
+
+        let mut at_cap = Vec::with_capacity(MAX_RETAINED_READ);
+        at_cap.resize(64 * 1024, 0);
+        shrink_read_scratch(&mut at_cap);
+        assert_eq!(at_cap.len(), 64 * 1024);
+        assert_eq!(at_cap.capacity(), MAX_RETAINED_READ);
 
         let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
         big.resize(MAX_RETAINED_READ + 1, 0);
         shrink_read_scratch(&mut big);
         assert!(big.is_empty());
+        assert_eq!(big.capacity(), 0);
         assert!(big.capacity() <= MAX_RETAINED_READ);
     }
 
@@ -3837,6 +3846,7 @@ mod scratch_cache_tests {
         READ.with(|r| {
             let r = r.borrow();
             assert!(r.is_empty());
+            assert_eq!(r.capacity(), 0);
             assert!(r.capacity() <= MAX_RETAINED_READ);
         });
 
