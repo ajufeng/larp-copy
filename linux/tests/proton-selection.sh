@@ -77,8 +77,6 @@ pick() {
     export HOME="$home"
     export LARP_LINUX_GPU="$gpu"
     export LARP_SYSTEM_COMPAT_TOOLS="$home/system-compat"
-    export LARP_DRM_SYSFS="$home/drm"
-    export LARP_VULKAN_ICD_DIRS="$home/icd.d"
     unset AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES
     if [[ -n "$protonpath" ]]; then
       export PROTONPATH="$protonpath"
@@ -91,7 +89,7 @@ pick() {
     done
     # shellcheck source=/dev/null
     source "$COMMON"
-    larp_find_proton
+    larp_find_proton "$home/drm" "$home/icd.d"
   )
 }
 
@@ -260,7 +258,6 @@ detect_gpu_env() {
   local drm="$1"
   shift
   (
-    export LARP_DRM_SYSFS="$drm"
     unset LARP_LINUX_GPU
     local kv
     for kv in "$@"; do
@@ -268,7 +265,7 @@ detect_gpu_env() {
     done
     # shellcheck source=/dev/null
     source "$COMMON"
-    larp_detect_gpu
+    larp_detect_gpu "$drm"
   )
 }
 
@@ -276,8 +273,6 @@ using_radv_env() {
   local drm="$1" icds="$2"
   shift 2
   (
-    export LARP_DRM_SYSFS="$drm"
-    export LARP_VULKAN_ICD_DIRS="$icds"
     unset LARP_LINUX_GPU AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES
     local kv
     for kv in "$@"; do
@@ -285,7 +280,11 @@ using_radv_env() {
     done
     # shellcheck source=/dev/null
     source "$COMMON"
-    if larp_using_radv; then printf yes; else printf no; fi
+    if larp_using_radv "$(larp_detect_gpu "$drm")" "$icds"; then
+      printf yes
+    else
+      printf no
+    fi
   )
 }
 

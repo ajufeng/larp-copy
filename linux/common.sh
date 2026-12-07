@@ -152,8 +152,8 @@ larp_icd_manifest_is_non_radv_amd() {
   [[ -f "$file" && -r "$file" ]] && grep -Eqi 'amdvlk|amdgpu-pro' "$file" 2>/dev/null
 }
 
-# Whether the active Linux Vulkan setup targets AMD RADV (rather than NVIDIA,
-# AMDVLK, or AMDGPU-PRO).
+# Whether the active Linux Vulkan setup targets AMD RADV. Takes the GPU vendor
+# and optional ICD directories for fixture tests.
 larp_using_radv() {
   local gpu="${1:-$(larp_detect_gpu)}"
   [[ "$gpu" == "amd" ]] || return 1
@@ -186,12 +186,8 @@ larp_using_radv() {
   # linux/run.sh defaults AMD_VULKAN_ICD to RADV, so RADV is active whenever a
   # RADV manifest is present; treat the host as non-RADV when AMDVLK or
   # AMDGPU-PRO manifests exist without any RADV manifest.
-  local -a icd_dirs=()
-  if [[ -n "${LARP_VULKAN_ICD_DIRS+x}" ]]; then
-    if [[ -n "$LARP_VULKAN_ICD_DIRS" ]]; then
-      IFS=':' read -r -a icd_dirs <<< "$LARP_VULKAN_ICD_DIRS" || true
-    fi
-  else
+  local -a icd_dirs=("${@:2}")
+  if [[ ${#icd_dirs[@]} -eq 0 ]]; then
     icd_dirs=(
       "${XDG_CONFIG_HOME:-$HOME/.config}/vulkan/icd.d"
       "/etc/vulkan/icd.d"
@@ -268,18 +264,16 @@ larp_proton_radv_skip() {
   return 1
 }
 
-# The newest Proton under the given Steam roots' compatibilitytools.d, or the
-# system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
-# that can run FSR 4; nothing when there is none. Newest by the folder's name
-# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
+# Takes the RADV guard flag ($1), followed by Steam roots. Searches their
+# compatibilitytools.d directories and $LARP_SYSTEM_COMPAT_TOOLS (default
+# /usr/share/steam/compatibilitytools.d) for an FSR 4-capable Proton. Prefers
+# GE-Proton and newer versions within each tier (11-16 before 11-3).
 larp_find_fsr4_proton() {
+  local use_radv="$1"
+  shift
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   local tier name
-  local use_radv=0
-  if larp_using_radv amd; then
-    use_radv=1
-  fi
   while IFS=$'\t' read -r tier name cand; do
     if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
       continue
@@ -310,6 +304,7 @@ larp_find_fsr4_proton() {
   return 1
 }
 
+# Optional DRM directory and ICD directories supply host fixtures in tests.
 larp_find_proton() {
   if [[ -n "${PROTONPATH:-}" ]]; then
     if [[ -f "$PROTONPATH/proton" ]]; then
@@ -332,8 +327,8 @@ larp_find_proton() {
   local -a skipped_radv=()
   local -A seen_skipped=()
   local root vdf lib cand gpu skip_name use_radv=0
-  gpu="$(larp_detect_gpu)"
-  if larp_using_radv "$gpu"; then
+  gpu="$(larp_detect_gpu "${1:-}")"
+  if larp_using_radv "$gpu" "${@:2}"; then
     use_radv=1
   fi
 
@@ -342,7 +337,7 @@ larp_find_proton() {
   # UpdateFfxApiProviderEx): GE-Proton 11, proton-cachyos. Proton
   # Experimental runs FSR 3.1 only.
   if [[ "$gpu" == "amd" ]]; then
-    cand="$(larp_find_fsr4_proton "${steam_roots[@]}" || true)"
+    cand="$(larp_find_fsr4_proton "$use_radv" "${steam_roots[@]}" || true)"
     if [[ -n "$cand" ]]; then
       printf '%s\n' "$cand"
       return 0
@@ -439,7 +434,7 @@ larp_detect_gpu() {
       ;;
   esac
 
-  local drm_dir="${LARP_DRM_SYSFS:-/sys/class/drm}"
+  local drm_dir="${1:-/sys/class/drm}"
   local vendor_file vendor has_nvidia=0 has_amd=0
   for vendor_file in "$drm_dir"/card*/device/vendor; do
     [[ -r "$vendor_file" ]] || continue
