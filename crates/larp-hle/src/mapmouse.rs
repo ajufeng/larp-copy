@@ -146,6 +146,7 @@ pub(crate) fn wheel_only() -> bool {
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
+static STRETCH: LazyLock<bool> = LazyLock::new(|| var_is("LARP_STRETCH", "1"));
 static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MAP_DRAG_SENS")
         .ok()
@@ -168,9 +169,14 @@ static LOGGED_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LOGGED_DRAG: AtomicBool = AtomicBool::new(false);
 static LOGGED_ZOOM: AtomicBool = AtomicBool::new(false);
 
-/// The Windows cursor over the window, as a share of its client area.
+/// The Windows cursor mapped to the map camera's viewport (used by camera
+/// raycast drag and wheel zoom pivot).
 static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
+/// The Windows cursor mapped to the centered 16:9 UI stage (used by
+/// `MAP_SET_CURSOR_NORM`, where the title draws its map cursor).
+static CURSOR_UI_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
+static CURSOR_UI_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
@@ -253,6 +259,49 @@ fn cursor_norm() -> [f32; 2] {
         f32::from_bits(CURSOR_NX.load(Ordering::Relaxed)),
         f32::from_bits(CURSOR_NY.load(Ordering::Relaxed)),
     ]
+}
+
+fn cursor_ui_norm() -> [f32; 2] {
+    [
+        f32::from_bits(CURSOR_UI_NX.load(Ordering::Relaxed)),
+        f32::from_bits(CURSOR_UI_NY.load(Ordering::Relaxed)),
+    ]
+}
+
+/// Computes `(camera_norm, ui_cursor_norm)` from client pixels `(x, y)` in a
+/// `w x h` client rect.
+///
+/// The title renders its map UI cursor inside the centered 16:9 area even on
+/// native ultrawide outputs (21:9, 32:9), while `MapCam` spans the full native
+/// output. When a 16:9 buffer is presented with aspect-preserving bars
+/// (`!native_output && !stretch`), both live inside that centered 16:9 rect;
+/// with `LARP_STRETCH=1` on a non-native buffer, both span the full client rect.
+fn client_norms_in_rect(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    stretch: bool,
+    native_output: bool,
+) -> Option<([f32; 2], [f32; 2])> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let full = [(x as f32 / wf).clamp(0.0, 1.0), (y as f32 / hf).clamp(0.0, 1.0)];
+    if stretch && !native_output {
+        return Some((full, full));
+    }
+    let ui_w = wf.min(hf * 16.0 / 9.0);
+    let ui_h = hf.min(wf * 9.0 / 16.0);
+    let ox = (wf - ui_w) * 0.5;
+    let oy = (hf - ui_h) * 0.5;
+    let ui = [
+        ((x as f32 - ox) / ui_w).clamp(0.0, 1.0),
+        ((y as f32 - oy) / ui_h).clamp(0.0, 1.0),
+    ];
+    let cam = if native_output { full } else { ui };
+    Some((cam, ui))
 }
 
 // ---------------------------------------------------------------------------
@@ -408,7 +457,7 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     if base == 0 || !ptr_ok(regs.rcx) || !ptr_ok(regs.rdx) {
         return;
     }
-    let norm = cursor_norm();
+    let norm = cursor_ui_norm();
     // SAFETY: `rdx` points to the call's `[f32; 4]` cursor buffer on the stack.
     unsafe {
         (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
@@ -614,7 +663,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 ensure_map_cursor_ready(base, handler);
                 // Keeps the cursor from locking onto a blip or pulling the map toward it.
                 ((rax + 0x48b) as *mut u8).write(2);
-                let norm = cursor_norm();
+                let norm = cursor_ui_norm();
                 type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
                 type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
                 let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
@@ -800,14 +849,14 @@ impl Ui {
     }
 }
 
-fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
+fn client_norms(hwnd: HWND, x: i32, y: i32) -> Option<([f32; 2], [f32; 2])> {
     let mut rect = RECT::default();
     // SAFETY: a plain query on a live window.
     if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    client_norms_in_rect(x, y, w, h, *STRETCH, larp_core::NATIVE_OUTPUT.get().is_some())
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -896,11 +945,13 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
-            let Some(norm) = client_norm(hwnd, x, y) else {
+            let Some((norm, ui_norm)) = client_norms(hwnd, x, y) else {
                 return;
             };
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+            CURSOR_UI_NX.store(ui_norm[0].to_bits(), Ordering::Relaxed);
+            CURSOR_UI_NY.store(ui_norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
@@ -909,9 +960,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
-            let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
+            let (norm, ui_norm) = client_norms(hwnd, x, y).unwrap_or_else(|| (cursor_norm(), cursor_ui_norm()));
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+            CURSOR_UI_NX.store(ui_norm[0].to_bits(), Ordering::Relaxed);
+            CURSOR_UI_NY.store(ui_norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             let held = Some(Held {
                 origin: (x, y),
@@ -1181,6 +1234,46 @@ mod tests {
         assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
         assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
         assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    }
+
+    #[test]
+    fn client_norms_align_ui_cursor_to_centered_16_9_on_ultrawide() {
+        // 16:9 display: camera and UI norms match full client area.
+        assert_eq!(client_norms_in_rect(0, 0, 2560, 1440, false, false), Some(([0.0, 0.0], [0.0, 0.0])));
+        assert_eq!(client_norms_in_rect(1280, 720, 2560, 1440, false, false), Some(([0.5, 0.5], [0.5, 0.5])));
+        assert_eq!(client_norms_in_rect(2560, 1440, 2560, 1440, false, false), Some(([1.0, 1.0], [1.0, 1.0])));
+
+        // Native 21:9 (3440x1440): UI cursor lives in centered 16:9 [440..3000],
+        // while camera (drag/zoom) spans the full 3440x1440 output.
+        let (cam_l, ui_l) = client_norms_in_rect(440, 0, 3440, 1440, false, true).unwrap();
+        assert!((cam_l[0] - 440.0 / 3440.0).abs() < 1e-6 && cam_l[1] == 0.0);
+        assert_eq!(ui_l, [0.0, 0.0]);
+        assert_eq!(client_norms_in_rect(1720, 720, 3440, 1440, false, true), Some(([0.5, 0.5], [0.5, 0.5])));
+        let (cam_r, ui_r) = client_norms_in_rect(3000, 1440, 3440, 1440, false, true).unwrap();
+        assert!((cam_r[0] - 3000.0 / 3440.0).abs() < 1e-6 && cam_r[1] == 1.0);
+        assert_eq!(ui_r, [1.0, 1.0]);
+        assert_eq!(client_norms_in_rect(0, 720, 3440, 1440, false, true), Some(([0.0, 0.5], [0.0, 0.5])));
+        assert_eq!(client_norms_in_rect(3440, 720, 3440, 1440, false, true), Some(([1.0, 0.5], [1.0, 0.5])));
+
+        // Native 32:9 (5120x1440): centered 16:9 UI sits at [1280..3840].
+        assert_eq!(client_norms_in_rect(1280, 0, 5120, 1440, false, true), Some(([0.25, 0.0], [0.0, 0.0])));
+        assert_eq!(client_norms_in_rect(2560, 720, 5120, 1440, false, true), Some(([0.5, 0.5], [0.5, 0.5])));
+        assert_eq!(client_norms_in_rect(3840, 1440, 5120, 1440, false, true), Some(([0.75, 1.0], [1.0, 1.0])));
+
+        // Non-native 16:9 pillarboxed on 21:9 (no stretch): both camera and UI use [440..3000].
+        assert_eq!(client_norms_in_rect(440, 720, 3440, 1440, false, false), Some(([0.0, 0.5], [0.0, 0.5])));
+        assert_eq!(client_norms_in_rect(3000, 720, 3440, 1440, false, false), Some(([1.0, 0.5], [1.0, 0.5])));
+
+        // Non-native 16:9 letterboxed on 16:10 (1920x1200, no stretch): centered 16:9 sits at y in [60..1140].
+        assert_eq!(client_norms_in_rect(960, 60, 1920, 1200, false, false), Some(([0.5, 0.0], [0.5, 0.0])));
+        assert_eq!(client_norms_in_rect(960, 1140, 1920, 1200, false, false), Some(([0.5, 1.0], [0.5, 1.0])));
+
+        // Non-native 16:9 stretched across 21:9 (LARP_STRETCH=1): both use full client rect.
+        let (cam_s, ui_s) = client_norms_in_rect(440, 720, 3440, 1440, true, false).unwrap();
+        assert!((cam_s[0] - 440.0 / 3440.0).abs() < 1e-6 && cam_s == ui_s);
+
+        // Degenerate rect returns None.
+        assert_eq!(client_norms_in_rect(10, 10, 0, 1440, false, true), None);
     }
 
     #[test]
