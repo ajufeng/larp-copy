@@ -471,7 +471,7 @@ impl Drop for Sparse {
         };
         // (a submission running now may have used it)
         if let Some(resource) = ended {
-            crate::host::retire(resource);
+            crate::host::retire_release(0, resource);
         }
     }
 }
@@ -536,6 +536,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
+    let mut back_bytes: usize = 0;
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
@@ -571,6 +572,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);
+            back_bytes = back_bytes.saturating_add(usize::try_from(e.chunk).unwrap_or(usize::MAX));
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -582,6 +584,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             for (c, k) in e.chunks {
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
+                back_bytes = back_bytes.saturating_add(usize::try_from(e.chunk).unwrap_or(usize::MAX));
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
@@ -601,9 +604,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry {
         host.geometry_tiles_sent();
     }
-    // The buffers before their pieces: no buffer left maps a piece given back.
+    // The buffers before their pieces: no buffer left maps a piece given back
+    // (preserve left-to-right tuple drop order: ended before back).
     if !back.is_empty() || !ended.is_empty() {
-        crate::host::retire((ended, back));
+        crate::host::retire_release_many(ended.len() + back.len(), back_bytes, (ended, back));
     }
 }
 
