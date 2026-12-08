@@ -251,3 +251,5 @@ pub fn host_is_uma() -> bool {
 }
 
 pub mod hud_layout;
+#[cfg(test)]
+mod burst_bench;
