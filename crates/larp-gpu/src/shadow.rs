@@ -4952,6 +4952,16 @@ pub(crate) fn near(va: u64) -> String {
     text
 }
 
+/// Registers the title buffer `[address, address + len)` with `buffer` as
+/// its host copy already made, for tests that record draws on a real list
+/// (`draw::host_input_views_tests`). [`unregister`] lets it go.
+#[cfg(test)]
+pub(crate) fn register_test_copy(buffer: ID3D12Resource, address: u64, len: u64) {
+    register(address as usize, address, len);
+    let shadow = Arc::new(Shadow::pieces(buffer, address, len));
+    buffers_mut().get_mut(&(address, address as usize)).expect("just registered").shadow = Some(shadow);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
