@@ -5232,8 +5232,53 @@ fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
     now.saturating_sub(used_ms) >= idle_ms
 }
 
-/// Drops `work.fetched` if it has been idle for several seconds, freeing the
-/// readback staging allocation between bursts.
+/// The plan/fence state [`trim_card_work`] checks before it may drop
+/// `CardWork::fetched`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardWorkOutstanding {
+    /// `CardWork::taken`: dwords of `differs` reserved by plans whose
+    /// results were not read yet.
+    taken: u32,
+    /// `CardWork::out`: plans made and not done with (`Host::card_done`).
+    out: u32,
+    /// With the fetch inside flights: fetches the old way whose flights
+    /// have not all landed yet (`CardInflight::brought` not empty).
+    inflight_pending: bool,
+}
+
+impl CardWorkOutstanding {
+    fn of(work: &CardWork) -> Self {
+        Self {
+            taken: work.taken,
+            out: work.out,
+            inflight_pending: work.inflight.as_ref().is_some_and(|i| !i.brought.is_empty()),
+        }
+    }
+
+    fn idle(self) -> bool {
+        self.taken == 0 && self.out == 0 && !self.inflight_pending
+    }
+}
+
+/// Whether `CardWork::fetched` may be dropped: idle for `idle_ms` *and* no
+/// plan, result or flight outstanding. An old timestamp alone does not
+/// prove the readback is unreferenced (a plan may stay out longer than the
+/// idle window).
+fn card_work_fetched_trimmable(used_ms: u64, now: u64, idle_ms: u64, outstanding: CardWorkOutstanding) -> bool {
+    outstanding.idle() && card_work_fetched_idle(used_ms, now, idle_ms)
+}
+
+/// Drops `work.fetched` if it has been idle for several seconds and nothing
+/// is outstanding, freeing the readback staging allocation between bursts.
+///
+/// Fence invariant: `fetched` is only written by `Host::card_back`, which
+/// records the copy into it, signals the graphics fence and waits for that
+/// value *before* releasing the `CARD_WORK` lock, so once the lock is held
+/// here no copy into `fetched` is pending on the card. `out == 0` (every
+/// plan reached `Host::card_done`, i.e. its submission ran and its results
+/// were read), `taken == 0` (no reserved result dwords) and no flight with
+/// an old-way fetch still to land are additionally required, so no plan that
+/// could still call `card_back` (and expect the buffer) is in the air.
 fn trim_card_work(now: u64) {
     const FETCHED_IDLE_MS: u64 = 5_000;
     let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
@@ -5242,7 +5287,9 @@ fn trim_card_work(now: u64) {
         let Some(work) = guard.as_mut() else {
             return;
         };
-        if work.fetched.is_some() && card_work_fetched_idle(work.fetched_used_ms, now, idle_ms) {
+        if work.fetched.is_some()
+            && card_work_fetched_trimmable(work.fetched_used_ms, now, idle_ms, CardWorkOutstanding::of(work))
+        {
             work.fetched.take()
         } else {
             None
@@ -5261,6 +5308,32 @@ mod card_work_tests {
         assert!(!card_work_fetched_idle(1000, 5999, 5000));
         assert!(card_work_fetched_idle(1000, 6000, 5000));
         assert!(!card_work_fetched_idle(5000, 4000, 5000));
+    }
+
+    #[test]
+    fn card_work_trims_only_when_idle_and_nothing_outstanding() {
+        let none = CardWorkOutstanding::default();
+        assert!(card_work_fetched_trimmable(1000, 60_000, 5000, none));
+        assert!(!card_work_fetched_trimmable(1000, 2000, 5000, none));
+    }
+
+    #[test]
+    fn card_work_old_timestamp_with_outstanding_plan_keeps_fetched() {
+        // A timestamp far past the idle window must not trim while a plan
+        // is still out, its result dwords are reserved, or a flight with an
+        // old-way fetch has yet to land.
+        let old = (1000, 1_000_000, 5000);
+        for outstanding in [
+            CardWorkOutstanding { out: 1, ..Default::default() },
+            CardWorkOutstanding { taken: 64, ..Default::default() },
+            CardWorkOutstanding { inflight_pending: true, ..Default::default() },
+            CardWorkOutstanding { taken: 64, out: 2, inflight_pending: true },
+        ] {
+            assert!(
+                !card_work_fetched_trimmable(old.0, old.1, old.2, outstanding),
+                "fetched trimmed with {outstanding:?}"
+            );
+        }
     }
 }
 
