@@ -1,23 +1,27 @@
-# Peer-review merge model: any maintainer in @larpcity/maintainers can review,
-# approve, and queue PRs once CI is green (GitHub enforces no self-approval).
-* @gamingwithhomie @larpcity/maintainers @ZerefDragnee1l @vanya890 @ambrosia-works @SteamEngineAmur @ExzoTikStyle @Logan1h @prikhi @erdtreefaithful @owsware @aptenstudio @Kal0s-design @kadiratesdev @smacket-dev @MertBak
+# Who must approve changes to each path (branch rules on main require a code-owner review).
+# Paths not listed here need one approval from anyone with write access, as before.
+# Later lines win over earlier ones.
 
-# Strictly repository-admin only (CI/workflows, build scripts, cargo config,
-# dependencies, executable launcher/shell scripts, and PR #376 blob scoping).
-/.github/ @gamingwithhomie
-**/.cargo/ @gamingwithhomie
-**/Cargo.toml @gamingwithhomie
-/Cargo.lock @gamingwithhomie
-**/build.rs @gamingwithhomie
-/docs/launchers/ @gamingwithhomie
-/linux/ @gamingwithhomie
-*.bat @gamingwithhomie
-*.cmd @gamingwithhomie
-*.ps1 @gamingwithhomie
-*.sh @gamingwithhomie
-/crates/larp-gpu/src/pipeline/blobs.rs @gamingwithhomie
+# Shader translation, the shader cache and the blob guard (#376): a wrong change rebuilds
+# every player's cache or breaks rendering.
+/crates/larp-shader/                      @larpcity/shader-reviewers
+/crates/larp-gpu/src/pipeline/blobs.rs    @gamingwithhomie
+/shaders/                                 @larpcity/shader-reviewers
 
-# Shader & replacement-shader changes (Cache: PARTIAL/FULL) — require admin or shader reviewer sign-off
-# so cache-invalidating PRs are batched into the planned Cache: FULL milestone.
-/crates/larp-shader/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio @SteamEngineAmur
-/shaders/ @gamingwithhomie @larpcity/shader-reviewers @vanya890 @owsware @aptenstudio
+# Loading and patching the title's code, and the process itself.
+/crates/larp-loader/                      @larpcity/shader-reviewers
+/crates/larp-pe/                          @larpcity/shader-reviewers
+
+# CI, workflows and repository rules: these run with the repository's secrets.
+/.github/                                 @gamingwithhomie @larpcity/release-managers
+
+# Build, toolchain and dependencies.
+/Cargo.toml                               @larpcity/shader-reviewers
+/Cargo.lock                               @larpcity/shader-reviewers
+/.cargo/                                  @larpcity/shader-reviewers
+/rust-toolchain.toml                      @larpcity/shader-reviewers
+/tools/                                   @larpcity/release-managers
+
+# Project rules.
+/AGENTS.md                                @gamingwithhomie
+/.github/CODEOWNERS                               @gamingwithhomie
