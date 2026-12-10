@@ -13,8 +13,14 @@
 //! after the update that read the input, so a call there would pace the
 //! wrong frame; the update thread is where Reflex sleeps for the same
 //! reason ([`crate::reflex`]). Outside the game (menus, the loading screen)
-//! no tick runs and the driver is not called: the last mode it was given
+//! no tick runs and the driver is not called: the last state it was given
 //! stands until the next tick.
+//!
+//! The SDK's state (mode and optional `maxFPS`) is given only when either
+//! changes; a null update on every tick inserts the latency-reducing delay.
+//! `maxFPS` follows larp's frame-rate cap (`LARP_FRAME_RATE`, else the
+//! settings' `frame_rate`), not the display refresh: a 30 fps cap gives 30,
+//! and 0 (uncapped) gives 0, which disables the frame-rate limiter.
 //!
 //! - Off by default: nothing is looked for, loaded or called until the
 //!   option is asked for ([`set`], from the settings at start or from the
@@ -44,7 +50,9 @@ use windows::core::{GUID, HRESULT, Interface};
 /// `IAmdExtAntiLagApi` (`44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`).
 const IID_ANTI_LAG: GUID = GUID::from_u128(0x44085fbe_e839_40c5_bf38_0ebc5ab4d0a6);
 
-/// SDK `APIData_v1`: 32 bytes.
+/// SDK `APIData_v1`: 32 bytes. `max_fps` is the SDK's optional frame-rate
+/// limiter; 0 disables it. It is the application's maximum target rate, not
+/// the rate a frame happened to take.
 #[repr(C)]
 struct ApiDataV1 {
     size: u32,
@@ -62,8 +70,15 @@ const MODE_ON: u32 = 1;
 const MODE_OFF: u32 = 2;
 
 impl ApiDataV1 {
-    fn mode(mode: u32) -> ApiDataV1 {
-        ApiDataV1 { size: 32, version: 1, mode, control: std::ptr::null(), control_len: 0, max_fps: 0 }
+    fn mode(mode: u32, max_fps: u32) -> ApiDataV1 {
+        ApiDataV1 {
+            size: 32,
+            version: 1,
+            mode,
+            control: std::ptr::null(),
+            control_len: 0,
+            max_fps,
+        }
     }
 }
 
@@ -84,14 +99,26 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 impl Api {
-    /// The SDK's `Update`: the mode (and no frame cap), once per frame.
-    fn update(&self, mode: u32) -> HRESULT {
-        let mut data = ApiDataV1::mode(mode);
+    /// The SDK's state update: the mode and the application's maximum
+    /// frame rate. Called only when either changes, as the SDK asks.
+    fn update_state(&self, mode: u32, max_fps: u32) -> HRESULT {
+        let mut data = ApiDataV1::mode(mode, max_fps);
         // SAFETY: live interface returned by AmdExtD3DCreateInterface; first word is its vtable;
         // `data` lives through the call.
         unsafe {
             let vtbl = *(self.0 as *const *const Vtbl);
             ((*vtbl).update)(self.0, (&raw mut data).cast())
+        }
+    }
+
+    /// The SDK's per-frame marker: a null state inserts the latency-reducing
+    /// delay at this point in the game tick.
+    fn insert_delay(&self) -> HRESULT {
+        // SAFETY: live interface; a null state asks the driver to insert its
+        // delay, as the SDK's Update does every frame.
+        unsafe {
+            let vtbl = *(self.0 as *const *const Vtbl);
+            ((*vtbl).update)(self.0, std::ptr::null_mut())
         }
     }
 }
@@ -113,6 +140,9 @@ static WANTED: AtomicBool = AtomicBool::new(false);
 /// The mode last given to the driver ([`MODE_ON`] or [`MODE_OFF`]),
 /// [`NONE`] before the first tick that gave one.
 static GIVEN: AtomicU32 = AtomicU32::new(NONE);
+/// The maximum frame rate last given with [`GIVEN`], [`NONE`] before the
+/// first state update.
+static GIVEN_FPS: AtomicU32 = AtomicU32::new(NONE);
 /// The ask the driver was last given [`GIVEN`] for: whether the layer was
 /// asked for Anti-Lag 2 at that call, which tells a change of the option
 /// from one of frame generation in the log.
@@ -215,20 +245,20 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     if hr.is_err() || out.is_null() {
         return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
-    let api = Api(out);
-    let hr = api.update(MODE_ON);
-    if hr.is_err() {
-        return Err(format!("driver refused Anti-Lag 2 initialization ({hr:?})"));
-    }
-    Ok(api)
+    Ok(Api(out))
 }
 
 /// One game tick's start, on the title's update thread, before the tick
 /// reads the pad: on while no frame is generated, told off once when
-/// generation starts. The mode is given at every tick, as the SDK asks.
+/// generation starts.
+///
+/// The SDK gives the state (mode and maximum frame rate) only when either
+/// changes, and then calls `UpdateAntiLagState` with no data on every frame
+/// to insert the latency-reducing delay. We do both here: the state on a
+/// change, then the null update on every tick that runs Anti-Lag 2.
 ///
 /// Outside the game there is no tick, so the driver is not called there;
-/// the last mode it was given stands. Turning the option off (the menu) is
+/// the last state it was given stands. Turning the option off (the menu) is
 /// given at the next tick, once, and then nothing.
 pub fn tick_start() {
     let wanted = wanted();
@@ -240,6 +270,9 @@ pub fn tick_start() {
     }
     let run = should_run(wanted, fg_enabled());
     let mode = if run { MODE_ON } else { MODE_OFF };
+    // The SDK's `maxFPS` is an optional limiter, not a refresh multiplier:
+    // it is the title's maximum target rate. 0 disables it.
+    let max_fps = if run { crate::frame::target_fps() } else { 0 };
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let given = GIVEN.load(Relaxed);
     // Off, and the driver already knows (or was never told): nothing more
@@ -247,27 +280,61 @@ pub fn tick_start() {
     if !run && given != MODE_ON {
         return;
     }
-    // Only a tick that runs Anti-Lag 2 may create the interface: frame
-    // generation starting or the option going off uses the one there is.
-    let fresh = run && API.get().is_none();
     let Some(api) = api(run) else {
         return;
     };
-    // An interface made at this tick was given MODE_ON by `create`: that was
-    // this tick's Update, and a second would count as another frame.
-    let hr = if fresh { HRESULT(0) } else { api.update(mode) };
-    if hr.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(?hr, run, "Anti-Lag 2: the driver refused a tick's update (said once)"));
-    } else if given != NONE && run != (given == MODE_ON) {
-        if wanted != ASKED.load(Relaxed) {
-            tracing::info!("Anti-Lag 2 {}", if run { "on" } else { "off" });
-        } else {
-            tracing::info!("Anti-Lag 2: frame generation {}", if run { "stopped, on again" } else { "started, off" });
+    let given_fps = GIVEN_FPS.load(Relaxed);
+    let state_changed = given == NONE || given != mode || given_fps != max_fps;
+    if state_changed {
+        let hr = api.update_state(mode, max_fps);
+        if hr.is_err() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    ?hr,
+                    run,
+                    max_fps,
+                    "Anti-Lag 2: the driver refused a state update (said once)"
+                )
+            });
+            return;
+        }
+        GIVEN.store(mode, Relaxed);
+        GIVEN_FPS.store(max_fps, Relaxed);
+        if given != NONE && run != (given == MODE_ON) {
+            if wanted != ASKED.load(Relaxed) {
+                tracing::info!("Anti-Lag 2 {}", if run { "on" } else { "off" });
+            } else {
+                tracing::info!(
+                    "Anti-Lag 2: frame generation {}",
+                    if run {
+                        "stopped, on again"
+                    } else {
+                        "started, off"
+                    }
+                );
+            }
+        }
+        // Log the cap on the first state and whenever it changes, so
+        // `play.log` shows what the driver was given (it is not visible
+        // anywhere else). 0 means the limiter is off.
+        if run && (given == NONE || given_fps != max_fps) {
+            tracing::info!(max_fps, "Anti-Lag 2: maximum frame rate");
+        }
+    }
+    if run {
+        let hr = api.insert_delay();
+        if hr.is_err() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    ?hr,
+                    "Anti-Lag 2: the driver refused a tick's delay (said once)"
+                )
+            });
         }
     }
     ASKED.store(wanted, Relaxed);
-    GIVEN.store(mode, Relaxed);
 }
 
 #[cfg(test)]

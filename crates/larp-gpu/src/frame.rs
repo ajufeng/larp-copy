@@ -81,6 +81,26 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
+/// The title's frame-rate cap now, in frames a second (0: uncapped).
+///
+/// `LARP_FRAME_RATE` fixes it when set; otherwise this is the settings'
+/// `frame_rate` as last applied. Before the settings apply, 0. This is the
+/// **maximum** the title aims for, not the rate a frame happened to take.
+pub fn target_fps() -> u32 {
+    target_fps_from(
+        std::env::var("LARP_FRAME_RATE").ok().as_deref(),
+        SETTING_RATE.load(Ordering::Relaxed),
+    )
+}
+
+/// [`target_fps`] from the raw pieces, so the parse and the clamp can be
+/// tested without touching the process environment.
+fn target_fps_from(requested: Option<&str>, setting: u32) -> u32 {
+    requested
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map_or(setting, |rate| rate.min(1000))
+}
+
 /// A cap above 60 frames a second, if one is asked for: `LARP_FRAME_RATE`
 /// when set (it fixes the setting), else the settings' `frame_rate`.
 fn rate_above_sixty() -> Option<u32> {
@@ -283,4 +303,25 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::target_fps_from;
+
+    #[test]
+    fn target_fps_uses_the_request_then_the_setting_and_clamps() {
+        // `LARP_FRAME_RATE` fixes the cap; spaces are trimmed.
+        assert_eq!(target_fps_from(Some("30"), 60), 30);
+        assert_eq!(target_fps_from(Some(" 144 "), 60), 144);
+        // 0 is uncapped, as the SDK's maxFPS 0 disables the limiter.
+        assert_eq!(target_fps_from(Some("0"), 60), 0);
+        // A request above the cap larp accepts is clamped to 1000.
+        assert_eq!(target_fps_from(Some("5000"), 60), 1000);
+        // A request that does not parse leaves the setting alone.
+        assert_eq!(target_fps_from(Some("nonsense"), 60), 60);
+        // Without a request the settings' `frame_rate` is used, including 0.
+        assert_eq!(target_fps_from(None, 30), 30);
+        assert_eq!(target_fps_from(None, 0), 0);
+    }
 }
