@@ -143,6 +143,9 @@ static GIVEN: AtomicU32 = AtomicU32::new(NONE);
 /// The maximum frame rate last given with [`GIVEN`], [`NONE`] before the
 /// first state update.
 static GIVEN_FPS: AtomicU32 = AtomicU32::new(NONE);
+/// The driver refused a later state update: no further state or delay calls
+/// are made for the run (said once).
+static REFUSED: AtomicBool = AtomicBool::new(false);
 /// The ask the driver was last given [`GIVEN`] for: whether the layer was
 /// asked for Anti-Lag 2 at that call, which tells a change of the option
 /// from one of frame generation in the log.
@@ -245,7 +248,19 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
     if hr.is_err() || out.is_null() {
         return Err(format!("driver returned no IAmdExtAntiLagApi ({hr:?})"));
     }
-    Ok(Api(out))
+    let api = Api(out);
+    // The first state here, not at the first tick: a driver that refuses it
+    // is reported as unavailable (as before) and the interface is not kept,
+    // instead of the state being tried again on every tick. The first tick's
+    // null update then inserts the delay.
+    let max_fps = crate::frame::target_fps();
+    let hr = api.update_state(MODE_ON, max_fps);
+    if hr.is_err() {
+        return Err(format!("driver refused Anti-Lag 2 initialization ({hr:?})"));
+    }
+    GIVEN.store(MODE_ON, Relaxed);
+    GIVEN_FPS.store(max_fps, Relaxed);
+    Ok(api)
 }
 
 /// One game tick's start, on the title's update thread, before the tick
@@ -261,6 +276,9 @@ fn create(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result
 /// the last state it was given stands. Turning the option off (the menu) is
 /// given at the next tick, once, and then nothing.
 pub fn tick_start() {
+    if REFUSED.load(Relaxed) {
+        return;
+    }
     let wanted = wanted();
     // Off, and the driver is not on (never told, or already told off):
     // nothing to load or take back. This is all a tick costs without the
@@ -283,20 +301,21 @@ pub fn tick_start() {
     let Some(api) = api(run) else {
         return;
     };
+    // `create` may have given the first state; read it after the interface is
+    // made so the first tick does not give it a second time.
+    let given = GIVEN.load(Relaxed);
     let given_fps = GIVEN_FPS.load(Relaxed);
     let state_changed = given == NONE || given != mode || given_fps != max_fps;
     if state_changed {
         let hr = api.update_state(mode, max_fps);
         if hr.is_err() {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(
-                    ?hr,
-                    run,
-                    max_fps,
-                    "Anti-Lag 2: the driver refused a state update (said once)"
-                )
-            });
+            REFUSED.store(true, Relaxed);
+            tracing::warn!(
+                ?hr,
+                run,
+                max_fps,
+                "Anti-Lag 2: the driver refused a state update; off for this run"
+            );
             return;
         }
         GIVEN.store(mode, Relaxed);
