@@ -70,9 +70,13 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
-/// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
+/// Backward demand propagation of dominating branch/select/conjunction facts (opt-in).
+pub const GUARDED: u32 = 512;
+/// The passes over the module (including opt-in [`GUARDED`]).
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | GUARDED;
+/// The passes enabled by default (everything except opt-in [`GUARDED`]).
+pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
+/// Every recognized pass bit, including opt-in [`GUARDED`].
 pub const ALL: u32 = MODULE | FIRST;
 
 /// What the instructions a module writes use, of the features a shader
@@ -531,10 +535,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | GUARDED) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | GUARDED) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -551,7 +555,11 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
+                }
+                if passes & GUARDED != 0 {
                     changed |= self.simplify_guarded_uses();
+                }
+                if passes & FOLD != 0 {
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -7331,7 +7339,7 @@ mod tests {
         m.call(b, writes, vec![out, z]);
         m.terminate(b, Term::Ret);
 
-        m.optimise(FOLD | REUSE | DEAD);
+        m.optimise(GUARDED | FOLD | REUSE | DEAD);
         let selects: Vec<_> = m.blocks[b]
             .body
             .iter()
@@ -7375,7 +7383,7 @@ mod tests {
         m.call(b, writes, vec![s0, z]);
         m.call(b, writes, vec![s1, k1]);
         m.terminate(b, Term::Ret);
-        m.optimise(FOLD | REUSE | DEAD);
+        m.optimise(GUARDED | FOLD | REUSE | DEAD);
         m.write();
         let selects = m.blocks[b]
             .body
@@ -7468,7 +7476,7 @@ mod tests {
         m.call(b, writes, vec![total, z]);
         m.terminate(b, Term::Ret);
 
-        m.optimise(FOLD | REUSE | DEAD);
+        m.optimise(GUARDED | FOLD | REUSE | DEAD);
         let selects = m.blocks[b]
             .body
             .iter()
@@ -7550,7 +7558,7 @@ mod tests {
             m.call(b, writes, vec![cur, z]);
             m.terminate(b, Term::Ret);
 
-            m.optimise(FOLD | REUSE | DEAD);
+            m.optimise(GUARDED | FOLD | REUSE | DEAD);
             let selects: Vec<V> = m.blocks[b]
                 .body
                 .iter()
@@ -7910,7 +7918,7 @@ mod tests {
         let (m_ref, _) = build();
         m_ref.write();
 
-        for passes in [FOLD | REUSE | DEAD, ALL] {
+        for passes in [GUARDED | FOLD | REUSE | DEAD, ALL] {
             let (mut m_opt, probes) = build();
             m_opt.optimise(passes);
             m_opt.write();
@@ -8081,7 +8089,7 @@ mod tests {
             m.call(exit, writes, vec![out, z]);
             m.terminate(exit, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             let Op::Phi(inc) = &m.insts[match p {
                 V::Inst(id) => id as usize,
                 _ => unreachable!(),
@@ -8128,7 +8136,7 @@ mod tests {
             m.call(f_blk, writes, vec![z, z]);
             m.terminate(f_blk, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             let has_select = m.blocks[b]
                 .body
                 .iter()
@@ -8163,7 +8171,7 @@ mod tests {
         m.call(f_blk, writes, vec![z, z]);
         m.terminate(f_blk, Term::Ret);
 
-        m.optimise(FOLD | DEAD);
+        m.optimise(GUARDED | FOLD | DEAD);
         assert!(
             m.blocks[b].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Select(..))),
             "direct and(g, select(g, icmp(fptosi(x), 0), fallback)) must keep select"
@@ -8199,7 +8207,7 @@ mod tests {
         m.call(b, writes, vec![sum, z]);
         m.terminate(b, Term::Ret);
 
-        m.optimise(FOLD | DEAD);
+        m.optimise(GUARDED | FOLD | DEAD);
         assert_eq!(select_operands(&m, s1), Some((g, vb, old)));
         assert_eq!(select_operands(&m, s2), Some((or_gh, old, vb)));
         m.write();
@@ -8282,7 +8290,7 @@ mod tests {
             m.call(f_blk, writes, vec![z, z]);
             m.terminate(f_blk, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             assert!(
                 m.blocks[b]
                     .body
@@ -8318,7 +8326,7 @@ mod tests {
             m.call(f_blk, writes, vec![z, z]);
             m.terminate(f_blk, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             assert!(
                 !m.blocks[b]
                     .body
@@ -8360,7 +8368,7 @@ mod tests {
             m.call(f_blk, writes, vec![z, z]);
             m.terminate(f_blk, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             assert!(
                 !m.blocks[b]
                     .body
@@ -8396,7 +8404,7 @@ mod tests {
             m.call(f_blk, writes, vec![z, z]);
             m.terminate(f_blk, Term::Ret);
 
-            m.optimise(FOLD | DEAD);
+            m.optimise(GUARDED | FOLD | DEAD);
             assert!(
                 select_operands(&m, safe_denom).is_some(),
                 "{op:?}: and(denom != 0, rhs) must keep guarded non-zero divisor select"
@@ -8439,7 +8447,7 @@ mod tests {
         m.call(b, writes, vec![sum, z]);
         m.terminate(b, Term::Ret);
 
-        m.optimise(FOLD | REUSE | DEAD);
+        m.optimise(GUARDED | FOLD | REUSE | DEAD);
         assert!(select_operands(&m, safe_sdiv).is_some(), "int SDiv divisor must stay guarded");
         assert!(select_operands(&m, safe_urem).is_some(), "int URem divisor must stay guarded");
         let V::Inst(q_f_id) = q_f else { unreachable!() };
@@ -8448,5 +8456,52 @@ mod tests {
             Op::Bin(Bin::SDiv, a, b) if a == num_f && b == denom_f
         ));
         m.write();
+    }
+
+    #[test]
+    fn guarded_demand_opt_in_default_mask_is_127() {
+        assert_eq!(GUARDED, 512);
+        assert_eq!(DEFAULT, 127);
+        assert_eq!(MODULE, 607);
+        assert_eq!(ALL, 639);
+        assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
+        assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
+        assert_eq!(crate::emit::parse_shader_opt(Some("639")), ALL);
+    }
+
+    #[test]
+    fn guarded_demand_dead_select_sharing_operand_with_live_arm() {
+        // Regression from mihalij's review: outer `select(cond, mid, fallback)` makes
+        // inner `mid = select(cond, op(v), v)` dead on the false arm while `v` is also
+        // shared by the live fallback arm; backward demand must preserve the live arm.
+        let Kit { mut m, b, reads, writes } = kit();
+        let (z, k1, k2, k7) = (m.i32(0), m.i32(1), m.i32(2), m.i32(7));
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let cond = m.cmp(b, pred::NE, r0, z);
+        let v = m.select(b, cond, r1, k7);
+        let op_v = m.bin(b, Bin::Add, v, k1);
+        let mid = m.select(b, cond, op_v, v);
+        let fallback = m.bin(b, Bin::Add, v, k2);
+        let outer = m.select(b, cond, mid, fallback);
+        m.call(b, writes, vec![outer, z]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        m.write();
+        // When `cond == false`, `v == 7`, so `fallback == 9` (must NOT become `r1 + 2`).
+        let stored = stores(&m, b);
+        assert_eq!(stored.len(), 1);
+        let (c, t, f) = select_operands(&m, stored[0][0]).expect("outer select kept");
+        assert_eq!(c, cond);
+        assert_eq!(m.int_k(f), Some((32, 9)), "false arm must stay 7 + 2 = 9, not r1 + 2");
+        let V::Inst(tid) = t else { panic!("expected add(r1, 1) on true arm, got {t:?}") };
+        assert!(
+            matches!(m.insts[tid as usize].op, Op::Bin(Bin::Add, a, b) if (a == r1 && b == k1) || (a == k1 && b == r1)),
+            "true arm must compute r1 + 1, got {:?}",
+            m.insts[tid as usize].op
+        );
     }
 }
