@@ -99,8 +99,8 @@ class MemoryReportTests(unittest.TestCase):
             self.assertEqual(json_data["peak_private_commit_mb"], 8192)
             self.assertEqual(len(json_data["series"]), 1)
 
-    def test_cli_reads_logs_with_supported_byte_order_marks(self):
-        text = memory_line("2026-01-01T00:00:00Z", 8192, 4096, 1024, 6144) + "\n"
+    def test_cli_reads_logs_with_supported_encodings(self):
+        text = memory_line("2026-01-01T00:00:00Z", 200, 150, 800, 1800) + "\n"
         logs = {
             "utf-8": text.encode("utf-8"),
             "utf-8 with a mark": b"\xef\xbb\xbf" + text.encode("utf-8"),
@@ -119,22 +119,59 @@ class MemoryReportTests(unittest.TestCase):
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                json_data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
-                self.assertEqual(json_data["peak_private_commit_mb"], 8192)
-                self.assertEqual(json_data["samples"], 1)
+                summary = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["peak_private_commit_mb"], 200)
+
+    def test_versioned_captures_keep_the_full_output_stem(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = root / "play.log"
+            for version, private in (("v1.2.3", 200), ("v1.2.4", 260)):
+                log.write_text(memory_line("2026-01-01T00:00:00Z", private, 150, 800, 1800),
+                               encoding="utf-8")
+                subprocess.run(
+                    [sys.executable, memory_report.__file__, log,
+                     "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", root / version],
+                    check=True, capture_output=True,
+                )
+            for version, private in (("v1.2.3", 200), ("v1.2.4", 260)):
+                self.assertTrue((root / (version + ".csv")).is_file())
+                summary = json.loads((root / (version + ".json")).read_text(encoding="utf-8"))
+                self.assertEqual(summary["peak_private_commit_mb"], private)
 
     def test_cli_does_not_create_outputs_for_empty_interval(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             log = root / "run.log"
             output = root / "memory"
-            log.write_text("", encoding="utf-8")
+            log.write_text(memory_line("2026-01-01T00:00:01Z", 200, 150, 800, 1800),
+                           encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, memory_report.__file__, log,
                  "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
                 capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 2)
+            self.assertIn("No host memory samples in this UTC range", result.stderr)
+            self.assertEqual(list(root.iterdir()), [log])
+
+    def test_release_summary_cannot_supply_detailed_memory_counters(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = root / "play.log"
+            log.write_text(
+                "2026-01-01T00:00:00Z INFO larp_gpu::shadow: memory: process 120 MB "
+                "private and resident; host copies of title memory 2 alive 10 MB\n",
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, memory_report.__file__, log,
+                 "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", root / "memory"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("diagnostics build", result.stderr)
+            self.assertIn("larp_gpu::copystat at DEBUG", result.stderr)
             self.assertEqual(list(root.iterdir()), [log])
 
 
