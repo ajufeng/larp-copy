@@ -10,6 +10,23 @@ from collections import defaultdict
 DEFAULT_REPO = "larpcity/larp"
 
 
+def git_supports_verbatim():
+    """Return whether the installed Git accepts patch-id --verbatim."""
+    try:
+        result = subprocess.run(
+            ["git", "patch-id", "--verbatim"],
+            input="",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return False
+    return result.returncode == 0
+
+
 def verbatim_patch_id(patch):
     """Return Git's verbatim patch-id, or None for an empty/unhashable diff."""
     if not patch.strip():
@@ -82,7 +99,8 @@ def render_report(result):
     else:
         lines.append("No matching patch IDs found; this does not prove the diffs are unrelated.")
     lines.append("")
-    lines.append("A matching patch ID is only a candidate: patch IDs do not compare all context or prove semantic equivalence. Inspect the complete diffs before deciding.")
+    lines.append("A matching patch ID is only a candidate: patch IDs do not prove semantic equivalence.")
+    lines.append("The comparison hashes each complete textual PR diff; it does not detect partial overlap or compare binary payloads. Inspect the complete diffs before deciding.")
     return "\n".join(lines)
 
 
@@ -96,6 +114,9 @@ def main(argv=None):
         parser.error("--pr needs at least two PR numbers")
     if len(set(args.pr)) != len(args.pr):
         parser.error("--pr numbers must be unique")
+    if not git_supports_verbatim():
+        print("Git 2.39 or newer is required for `git patch-id --verbatim`.", file=sys.stderr)
+        return 1
     try:
         diffs = {number: fetch_diff(args.repo, number) for number in args.pr}
         result = compare_diffs(diffs)
@@ -103,7 +124,7 @@ def main(argv=None):
         print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(result, indent=2) if args.json else render_report(result))
-    return 0
+    return 3 if result["matches"] else 0
 
 
 if __name__ == "__main__":
