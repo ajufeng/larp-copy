@@ -60,9 +60,10 @@ fn build_config() -> String {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let var = |name: &str| std::env::var(name).unwrap_or_default();
-    let mut features: Vec<String> = std::env::vars()
+    let mut features: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| {
-            k.strip_prefix("CARGO_FEATURE_")
+            k.to_str()
+                .and_then(|s| s.strip_prefix("CARGO_FEATURE_"))
                 .map(str::to_ascii_lowercase)
         })
         .collect();
