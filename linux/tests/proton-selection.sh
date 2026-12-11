@@ -85,7 +85,7 @@ pick() {
     fi
     local kv
     for kv in "$@"; do
-      export "$kv"
+      export "${kv?}"
     done
     # shellcheck source=/dev/null
     source "$COMMON"
@@ -203,6 +203,37 @@ check "AMD: ... but explicit PROTONPATH to older proton-cachyos-slr is kept" \
   "$(pick "$home" amd "$cachy")" "$cachy"
 
 home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+cachy="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+check "AMD: skips renamed old CachyOS during FSR 4 discovery" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: keeps explicit PROTONPATH to renamed old CachyOS" \
+  "$(pick "$home" amd "$cachy")" "$cachy"
+
+home="$(fake_empty_home)"
+cachy="$home/system-compat/proton-renamed"
+fake_proton "$cachy" no-switch
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+got="$(pick "$home" amd 2>/dev/null || true)"
+check "AMD: skips renamed old CachyOS in fallback" "$got" ""
+check "NVIDIA: still allows renamed old CachyOS in fallback" \
+  "$(pick "$home" nvidia)" "$cachy"
+
+home="$(fake_home)"
+cachy_new="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy_new" fsr4
+printf '1796600000 cachyos-11.0-20261206-slr\n' >"$cachy_new/version"
+check "AMD: accepts renamed newer CachyOS" "$(pick "$home" amd)" "$cachy_new"
+
+home="$(fake_home)"
+ge16="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16-x86_64"
+fake_proton "$ge16" fsr4
+printf '1796440000 GE-Proton11-16\n' >"$ge16/version"
+check "AMD: accepts GE-Proton11-16 with a version file" "$(pick "$home" amd)" "$ge16"
+
+home="$(fake_home)"
 cachy_new="$home/system-compat/proton-cachyos-slr"
 fake_proton "$cachy_new" fsr4
 printf '1796600000 cachyos-11.0-20261206-slr\n' >"$cachy_new/version"
@@ -261,7 +292,7 @@ detect_gpu_env() {
     unset LARP_LINUX_GPU
     local kv
     for kv in "$@"; do
-      export "$kv"
+      export "${kv?}"
     done
     # shellcheck source=/dev/null
     source "$COMMON"
@@ -276,7 +307,7 @@ using_radv_env() {
     unset LARP_LINUX_GPU AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES
     local kv
     for kv in "$@"; do
-      export "$kv"
+      export "${kv?}"
     done
     # shellcheck source=/dev/null
     source "$COMMON"

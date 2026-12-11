@@ -250,11 +250,12 @@ larp_proton_radv_skip() {
 
   # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
   # vkd3d-proton and abort on RADV frame 1; 20261120 is a conservative cutoff
-  # ahead of late-Nov/Dec builds with updated vkd3d-proton.
-  if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+  # ahead of late-Nov/Dec builds with updated vkd3d-proton. Use the version
+  # file because tools such as umu may name the folder "Proton-CachyOS Latest".
+  if [[ -f "$cand/version" && -r "$cand/version" ]]; then
     ver="$(<"$cand/version")"
-    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
-      cachy_date="${BASH_REMATCH[1]}"
+    if [[ "$ver" =~ (^|[[:space:]])cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+      cachy_date="${BASH_REMATCH[2]}"
       if ((10#$cachy_date < 20261120)); then
         return 0
       fi
