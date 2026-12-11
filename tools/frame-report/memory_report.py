@@ -15,7 +15,7 @@ from pathlib import Path
 import re
 import json
 
-from frame_report import log_encoding, timestamp
+from frame_report import _logical_lines, log_encoding, timestamp
 
 FIELDS = (
     "private_commit_mb",
@@ -48,8 +48,7 @@ OPTIONAL = {
 def memory_samples(lines, start=None, end=None, *, require_records=False):
     """Yield detailed samples in [start, end). The CLI also checks the capture format."""
     seen_record = False
-    for lineno, raw in enumerate(lines, 1):
-        line = re.sub(r"\x1b\[[0-9;]*m", "", raw)
+    for lineno, line in _logical_lines(lines):
         match = MEMORY_LINE.search(line)
         if not match:
             continue

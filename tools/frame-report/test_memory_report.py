@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -22,6 +23,10 @@ def memory_line(stamp, private, working, available, headroom, extras=True):
         f"({working} MB of it in memory; the PC has {available} MB free and "
         f"{headroom} MB left to commit){suffix}"
     )
+
+
+def tee_wrap(line, width=79):
+    return textwrap.wrap(line, width=width, break_long_words=True, break_on_hyphens=False)
 
 
 class MemoryReportTests(unittest.TestCase):
@@ -100,12 +105,18 @@ class MemoryReportTests(unittest.TestCase):
             self.assertEqual(len(json_data["series"]), 1)
 
     def test_cli_reads_logs_with_supported_encodings(self):
-        text = memory_line("2026-01-01T00:00:00Z", 200, 150, 800, 1800) + "\n"
+        records = [
+            memory_line("2026-01-01T00:00:00Z", 200, 150, 800, 1800),
+            memory_line("2026-01-01T00:00:01Z", 300, 220, 700, 1600),
+        ]
+        wrapped = "\r\n".join(
+            chunk for record in records for chunk in tee_wrap(record)
+        ) + "\r\n"
         logs = {
-            "utf-8": text.encode("utf-8"),
-            "utf-8 with a mark": b"\xef\xbb\xbf" + text.encode("utf-8"),
-            "utf-16 le": b"\xff\xfe" + text.encode("utf-16-le"),
-            "utf-16 be": b"\xfe\xff" + text.encode("utf-16-be"),
+            "utf-8": wrapped.encode("utf-8"),
+            "utf-8 with a mark": b"\xef\xbb\xbf" + wrapped.encode("utf-8"),
+            "utf-16 le": b"\xff\xfe" + wrapped.encode("utf-16-le"),
+            "utf-16 be": b"\xfe\xff" + wrapped.encode("utf-16-be"),
         }
         for name, data in logs.items():
             with self.subTest(log=name), tempfile.TemporaryDirectory() as folder:
@@ -115,12 +126,14 @@ class MemoryReportTests(unittest.TestCase):
                 log.write_bytes(data)
                 result = subprocess.run(
                     [sys.executable, memory_report.__file__, log,
-                     "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
+                     "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z", output],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 summary = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
-                self.assertEqual(summary["peak_private_commit_mb"], 200)
+                self.assertEqual(summary["samples"], 2)
+                self.assertEqual(summary["peak_private_commit_mb"], 300)
+                self.assertEqual(summary["peak_card_buffers_mb"], 256)
 
     def test_versioned_captures_keep_the_full_output_stem(self):
         with tempfile.TemporaryDirectory() as folder:
