@@ -208,7 +208,7 @@ fn auto_stream_budget(asked: u64, process_budget: Option<u64>, physical: u64) ->
 fn auto_stream_budget_for_adapter(
     asked: u64,
     process_budget: Option<u64>,
-    system: Option<u64>,
+    local_budget: Option<u64>,
     dedicated: u64,
     uma: Option<bool>,
 ) -> u64 {
@@ -218,13 +218,13 @@ fn auto_stream_budget_for_adapter(
 
     match uma {
         Some(true) => {
-            // UMA's dedicated-memory descriptor is only a reservation. The
-            // system local-segment budget gates the adapter size, while the
-            // process budget determines the one-third share.
-            let (Some(system), Some(process_budget)) = (system, process_budget) else {
+            // UMA's dedicated-memory descriptor is only a reservation.
+            // The uncapped WDDM local-segment budget gates the adapter-size
+            // threshold; the process budget determines the one-third share.
+            let (Some(local_budget), Some(process_budget)) = (local_budget, process_budget) else {
                 return 0;
             };
-            auto_stream_budget(0, Some(process_budget), system)
+            auto_stream_budget(0, Some(process_budget), local_budget)
         }
         Some(false) => auto_stream_budget(0, process_budget, dedicated),
         None => 0,
@@ -320,14 +320,14 @@ fn lower_budget() {
         let asked = auto_stream_budget_for_adapter(
             0,
             memory.budget,
-            memory.system,
+            memory.local,
             dedicated,
             Some(uma),
         );
         if asked == 0 {
             tracing::info!(
                 uma,
-                local_system_mb = memory.system.map(|bytes| bytes >> 20),
+                local_budget_mb = memory.local.map(|bytes| bytes >> 20),
                 local_process_budget_mb = memory.budget.map(|bytes| bytes >> 20),
                 dedicated_mb = dedicated >> 20,
                 "streamed memory: no automatic pool budget selected; keeping the title's pool budget"
@@ -1588,10 +1588,10 @@ mod tests {
     }
 
     #[test]
-    fn uma_budget_uses_system_capacity_for_gate_and_process_budget_for_share() {
+    fn uma_budget_uses_uncapped_local_budget_for_gate_and_process_budget_for_share() {
         const GIB: u64 = 1 << 30;
 
-        // A 12 GiB UMA system is not a small adapter even if its process
+        // A 12 GiB uncapped UMA local budget is not a small adapter even if its process
         // budget is only 6 GiB; the 128 MiB dedicated reservation is ignored.
         assert_eq!(
             auto_stream_budget_for_adapter(
@@ -1603,7 +1603,7 @@ mod tests {
             ),
             0
         );
-        // Below the 10 GiB system gate, the process budget supplies the share.
+        // Below the 10 GiB local-budget gate, the process budget supplies the share.
         assert_eq!(
             auto_stream_budget_for_adapter(
                 0,

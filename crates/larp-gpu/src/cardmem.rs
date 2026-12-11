@@ -118,7 +118,7 @@ pub(crate) struct Figures {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamingBudget {
     /// Raw WDDM local-segment budget, before the launch's card-budget cap.
-    pub(crate) system: Option<u64>,
+    pub(crate) local: Option<u64>,
     /// Local process budget after applying `--card-budget`, when known.
     pub(crate) budget: Option<u64>,
 }
@@ -130,7 +130,7 @@ fn streaming_budget_for(local: Option<u64>, asked: u64) -> StreamingBudget {
         (None, 0) => None,
         (None, asked) => Some(asked),
     };
-    StreamingBudget { system: local, budget }
+    StreamingBudget { local, budget }
 }
 
 impl Figures {
@@ -642,14 +642,14 @@ mod tests {
         assert_eq!(
             streaming_budget_for(Some(gb(12)), gb(6)),
             StreamingBudget {
-                system: Some(gb(12)),
+                local: Some(gb(12)),
                 budget: Some(gb(6)),
             }
         );
         assert_eq!(
             streaming_budget_for(Some(gb(6)), 0),
             StreamingBudget {
-                system: Some(gb(6)),
+                local: Some(gb(6)),
                 budget: Some(gb(6)),
             }
         );
@@ -661,21 +661,21 @@ mod tests {
         assert_eq!(
             streaming_budget_for(None, 0),
             StreamingBudget {
-                system: None,
+                local: None,
                 budget: None,
             }
         );
         assert_eq!(
             streaming_budget_for(None, gb(4)),
             StreamingBudget {
-                system: None,
+                local: None,
                 budget: Some(gb(4)),
             }
         );
         assert_eq!(
             streaming_budget_for(Some(0), gb(4)),
             StreamingBudget {
-                system: Some(0),
+                local: Some(0),
                 budget: Some(0),
             }
         );
