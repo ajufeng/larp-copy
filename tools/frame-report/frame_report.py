@@ -85,7 +85,7 @@ _CONTINUATION_FRAGMENTS = (
 _WORD_ENDINGS = frozenset({
     "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
-    "over", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
+    "over", "per", "percentile", "presents", "private", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
 })
 
@@ -104,7 +104,8 @@ def _starts_new_line(line):
 def _relevant(line):
     return ("times between presents over " in line or "dropped per frame:" in line
             or "card's time by what ran" in line or "card memory, the system's count:" in line
-            or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None)
+            or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None
+            or ("memory: " in line and " MB private" in line))
 
 
 def _incomplete(line):
@@ -127,6 +128,10 @@ def _incomplete(line):
         required = (HOST["ms"], HOST["draws"], HOST["dropped"])
         if any(number(line, p) is None for p in required):
             return True
+    if "memory: " in line and " MB private" in line:
+        # The copystat record ends with the card-buffer counter; keep joining
+        # even when an earlier physical chunk already contains the core fields.
+        return re.search(r"\d+ card buffers [\d.]+ MB\s*$", line) is None
     return False
 
 
@@ -166,12 +171,12 @@ def _joins(logical, previous, physical):
 
 
 def _logical_lines(lines):
-    """Yield (first physical lineno, logical line), undoing Tee-Object's breaks for the lines windows() reads.
+    """Yield logical lines, undoing Tee-Object's breaks for frame and host-memory reports.
 
-    A chunk joins the previous marker/fps/card-time/card-memory logical line when it does not start a new
+    A chunk joins the previous marker/fps/card-time/card-memory/host-memory logical line when it does not start a new
     known log line and any of: the previous physical line was 79+ visible characters (queue_timing's floor),
     the chunk carries a fragment of such a line, or the logical line is incomplete yet. This preprocessing
-    covers all four line kinds windows() consumes, not only the window marker.
+    covers the line kinds consumed by frame_report and memory_report.
     """
     logical = None
     start = 1
