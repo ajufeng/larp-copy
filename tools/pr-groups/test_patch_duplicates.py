@@ -1,4 +1,5 @@
 import io
+import subprocess
 import unittest
 from unittest import mock
 
@@ -62,6 +63,52 @@ class PatchIdTests(unittest.TestCase):
             patch_duplicates.verbatim_patch_id(PATCH_A),
             patch_duplicates.verbatim_patch_id(PATCH_OTHER),
         )
+
+    def test_line_endings_match_git_verbatim_byte_for_byte(self):
+        lf = PATCH_A
+        crlf = PATCH_A.replace("+new_value()\n", "+new_value()\r\n")
+        bare_cr = PATCH_A.replace("+new_value()\n", "+new_value()\r")
+        patches = (
+            lf,
+            crlf,
+            bare_cr,
+            lf.encode("utf-8"),
+            crlf.encode("utf-8"),
+            bare_cr.encode("utf-8"),
+        )
+        expected_ids = {}
+        cases = zip(
+            ("LF", "CRLF", "bare CR", "LF bytes", "CRLF bytes", "bare CR bytes"),
+            patches,
+        )
+        for name, patch in cases:
+            raw = patch if isinstance(patch, bytes) else patch.encode("utf-8")
+            direct = subprocess.run(
+                ["git", "patch-id", "--verbatim"],
+                input=raw,
+                capture_output=True,
+                check=True,
+            )
+            expected = direct.stdout.split()[0].decode("ascii")
+            expected_ids[name] = expected
+            self.assertEqual(patch_duplicates.verbatim_patch_id(patch), expected)
+
+        self.assertNotEqual(expected_ids["LF"], expected_ids["CRLF"])
+        self.assertNotEqual(expected_ids["LF"], expected_ids["bare CR"])
+
+
+class DiffBytesTests(unittest.TestCase):
+    def test_fetch_diff_returns_gh_output_without_text_normalization(self):
+        expected = b"diff --git a/file b/file\r\n+value\r\n"
+        completed = subprocess.CompletedProcess(
+            args=["gh", "pr", "diff", "10"],
+            returncode=0,
+            stdout=expected,
+            stderr=b"",
+        )
+        with mock.patch("patch_duplicates.subprocess.run", return_value=completed) as run:
+            self.assertEqual(patch_duplicates.fetch_diff("owner/repo", 10), expected)
+        self.assertNotIn("text", run.call_args.kwargs)
 
 
 @REQUIRES_VERBATIM

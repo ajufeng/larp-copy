@@ -30,7 +30,13 @@ def git_supports_verbatim():
 
 
 def verbatim_patch_id(patch):
-    """Return Git's verbatim patch-id, or None for an empty/unhashable diff."""
+    """Return Git's verbatim patch-id, or None for an empty/unhashable diff.
+
+    Pass diff bytes unchanged: text mode would normalize CRLF and bare CR
+    while reading, then translate LF on Windows while writing to Git.
+    """
+    if isinstance(patch, str):
+        patch = patch.encode("utf-8")
     if not patch.strip():
         return None
     try:
@@ -38,9 +44,6 @@ def verbatim_patch_id(patch):
             ["git", "patch-id", "--verbatim"],
             input=patch,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
         )
     except FileNotFoundError:
@@ -48,14 +51,17 @@ def verbatim_patch_id(patch):
     except OSError as error:
         raise RuntimeError(f"could not run git: {error}") from error
     if result.returncode:
-        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        detail = (
+            result.stderr.decode("utf-8", "replace").strip()
+            or f"exit code {result.returncode}"
+        )
         raise RuntimeError(f"git patch-id failed: {detail}")
     fields = result.stdout.split()
-    return fields[0] if fields else None
+    return fields[0].decode("ascii") if fields else None
 
 
 def compare_diffs(diffs):
-    """Compare {PR number: patch text}; return records and matching patch-id candidate groups."""
+    """Compare {PR number: patch bytes or text}; return records and matching groups."""
     records = []
     by_id = defaultdict(list)
     for number in sorted(diffs):
@@ -71,13 +77,11 @@ def compare_diffs(diffs):
 
 
 def fetch_diff(repo, number):
+    """Return the PR diff bytes from gh without changing line endings."""
     try:
         result = subprocess.run(
             ["gh", "pr", "diff", str(number), "--repo", repo],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             check=False,
         )
     except FileNotFoundError:
@@ -85,7 +89,10 @@ def fetch_diff(repo, number):
     except OSError as error:
         raise RuntimeError(f"could not run gh for PR #{number}: {error}") from error
     if result.returncode:
-        detail = result.stderr.strip() or f"exit code {result.returncode}"
+        detail = (
+            result.stderr.decode("utf-8", "replace").strip()
+            or f"exit code {result.returncode}"
+        )
         raise RuntimeError(f"gh pr diff #{number} failed: {detail}")
     return result.stdout
 

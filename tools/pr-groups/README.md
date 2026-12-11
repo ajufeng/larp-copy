@@ -49,7 +49,7 @@ Compare a related set of open PRs without changing branches or repository state:
     python patch_duplicates.py --pr 2507 2505 2469 --json
 
 Requires Git 2.39+ (the `git patch-id --verbatim` option) and an authenticated `gh` CLI.
-The tool runs `gh pr diff` and hashes each complete textual PR diff as one patch, preserving whitespace. It detects exact whole-diff copies after rebase or cherry-pick even when commit hashes and PR metadata differ; it does not detect partial overlap when one PR contains additional changes.
+The tool passes the raw bytes from `gh pr diff` to `git patch-id --verbatim`, preserving whitespace and line endings instead of letting Python text mode normalize them. It hashes each complete textual PR diff as one patch and detects exact whole-diff copies after rebase or cherry-pick even when commit hashes and PR metadata differ; it does not detect partial overlap when one PR contains additional changes.
 GitHub's textual diff does not include binary payloads. A PR with binary assets plus identical text hunks can therefore appear as a candidate match even when the binary assets differ.
 It is deliberately read-only and requires at least two explicit PR numbers; it never closes PRs or assumes that different patch IDs mean changes are unrelated. Matches are candidates only: inspect the complete diffs before deciding.
 
