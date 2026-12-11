@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sample_memory import (
     CSV_FIELDS,
-    PDH_CSTATUS_VALID_DATA,
     PDH_COUNTER_PATHS,
+    PDH_CSTATUS_VALID_DATA,
     PDH_FMT_COUNTERVALUE,
     WindowsSampler,
     capture,
@@ -82,18 +82,22 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(result["process_page_faults_delta"], 0x100000005)
 
     def test_unavailable_optional_counters_stay_null(self):
-        result = summarize([{
-            "process_working_set_bytes": 10 * 1024 * 1024,
-            "process_private_bytes": 12 * 1024 * 1024,
-            "physical_available_bytes": 2 * 1024 * 1024 * 1024,
-            "commit_used_bytes": 3 * 1024 * 1024 * 1024,
-            "commit_headroom_bytes": 4 * 1024 * 1024 * 1024,
-            "process_page_faults": 7,
-            "pages_input_per_sec": None,
-            "page_reads_per_sec": None,
-            "disk_read_bytes_per_sec": None,
-            "disk_read_latency_ms": None,
-        }])
+        result = summarize(
+            [
+                {
+                    "process_working_set_bytes": 10 * 1024 * 1024,
+                    "process_private_bytes": 12 * 1024 * 1024,
+                    "physical_available_bytes": 2 * 1024 * 1024 * 1024,
+                    "commit_used_bytes": 3 * 1024 * 1024 * 1024,
+                    "commit_headroom_bytes": 4 * 1024 * 1024 * 1024,
+                    "process_page_faults": 7,
+                    "pages_input_per_sec": None,
+                    "page_reads_per_sec": None,
+                    "disk_read_bytes_per_sec": None,
+                    "disk_read_latency_ms": None,
+                }
+            ]
+        )
 
         self.assertIsNone(result["peak_pages_input_per_sec"])
         self.assertIsNone(result["peak_page_reads_per_sec"])
@@ -112,7 +116,9 @@ class SummarizeTests(unittest.TestCase):
 
         def add_counter(_query, path, _userdata, counter_ptr):
             if path == PDH_COUNTER_PATHS["pages_input_per_sec"]:
-                ctypes.cast(counter_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 2
+                ctypes.cast(
+                    counter_ptr, ctypes.POINTER(ctypes.c_void_p)
+                ).contents.value = 2
                 return 0
             return ctypes.c_long(0xC0000BB8).value
 
@@ -127,7 +133,10 @@ class SummarizeTests(unittest.TestCase):
         sampler._skip_pdh_rate_sample = True
         stderr = StringIO()
 
-        with patch("sample_memory.ctypes.WinDLL", return_value=pdh, create=True), redirect_stderr(stderr):
+        with (
+            patch("sample_memory.ctypes.WinDLL", return_value=pdh, create=True),
+            redirect_stderr(stderr),
+        ):
             sampler._open_pdh()
 
         self.assertEqual(sampler.pdh_counters_available, ["pages_input_per_sec"])
@@ -140,7 +149,9 @@ class SummarizeTests(unittest.TestCase):
                 return 0
 
             def PdhGetFormattedCounterValue(self, _counter, _format, _kind, value_ptr):
-                value = ctypes.cast(value_ptr, ctypes.POINTER(PDH_FMT_COUNTERVALUE)).contents
+                value = ctypes.cast(
+                    value_ptr, ctypes.POINTER(PDH_FMT_COUNTERVALUE)
+                ).contents
                 value.CStatus = PDH_CSTATUS_VALID_DATA
                 value.Value.doubleValue = 17.5
                 return 0
@@ -153,6 +164,7 @@ class SummarizeTests(unittest.TestCase):
 
         self.assertIsNone(sampler._counter_values()["pages_input_per_sec"])
         self.assertEqual(sampler._counter_values()["pages_input_per_sec"], 17.5)
+
     def test_capture_writes_csv_and_summary_with_fake_windows_api(self):
         row = {
             "timestamp_utc": "2026-12-08T00:00:00Z",
@@ -174,7 +186,7 @@ class SummarizeTests(unittest.TestCase):
         }
 
         class FakeSampler:
-            pdh_counters_available = ["pages_input_per_sec"]
+            pdh_counters_available = ("pages_input_per_sec",)
 
             def __init__(self, _pid):
                 pass
@@ -201,7 +213,9 @@ class SummarizeTests(unittest.TestCase):
             self.assertGreaterEqual(len(rows), 1)
             self.assertEqual(list(records[0]), list(CSV_FIELDS))
             self.assertEqual(saved_summary["pid"], 123)
-            self.assertEqual(saved_summary["pdh_counters_available"], ["pages_input_per_sec"])
+            self.assertEqual(
+                saved_summary["pdh_counters_available"], ["pages_input_per_sec"]
+            )
             self.assertEqual(saved_summary["metrics"], summary["metrics"])
             self.assertEqual(summary["metrics"]["peak_process_private_mib"], 18.0)
 

@@ -20,6 +20,7 @@ import sys
 import time
 from ctypes import wintypes
 from datetime import datetime, timezone
+from itertools import pairwise
 from pathlib import Path
 
 CSV_FIELDS = (
@@ -117,7 +118,7 @@ class PDH_FMT_COUNTERVALUE(ctypes.Structure):
     _fields_ = [("CStatus", wintypes.DWORD), ("Value", _PDH_VALUE)]
 
 
-def _mib(value: int | float | None) -> float | None:
+def _mib(value: float | None) -> float | None:
     return round(value / (1024 * 1024), 2) if value is not None else None
 
 
@@ -145,14 +146,16 @@ def summarize(rows: list[dict]) -> dict:
     page_faults = [row.get("process_page_faults") for row in rows]
     page_faults_delta = None
     if len(page_faults) >= 2 and all(
-        isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 0xFFFFFFFF
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= 0xFFFFFFFF
         for value in page_faults
     ):
         # PageFaultCount is a DWORD; accumulate each interval so multiple
         # counter rollovers within one capture are not lost.
         page_faults_delta = sum(
             (current - previous) & 0xFFFFFFFF
-            for previous, current in zip(page_faults, page_faults[1:])
+            for previous, current in pairwise(page_faults)
         )
     return {
         "samples": len(rows),
@@ -178,7 +181,11 @@ class WindowsSampler:
         self.pid = pid
         self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self.psapi = ctypes.WinDLL("psapi", use_last_error=True)
-        self.kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self.kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
         self.kernel32.OpenProcess.restype = wintypes.HANDLE
         self.kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         self.kernel32.CloseHandle.restype = wintypes.BOOL
@@ -190,10 +197,15 @@ class WindowsSampler:
             wintypes.DWORD,
         ]
         self.psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-        self.psapi.GetPerformanceInfo.argtypes = [ctypes.POINTER(PERFORMANCE_INFORMATION), wintypes.DWORD]
+        self.psapi.GetPerformanceInfo.argtypes = [
+            ctypes.POINTER(PERFORMANCE_INFORMATION),
+            wintypes.DWORD,
+        ]
         self.psapi.GetPerformanceInfo.restype = wintypes.BOOL
 
-        self.process = self.kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
+        self.process = self.kernel32.OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid
+        )
         if not self.process:
             raise ctypes.WinError(ctypes.get_last_error(), f"OpenProcess({pid}) failed")
         self.pdh_query = None
@@ -204,13 +216,27 @@ class WindowsSampler:
     def _open_pdh(self) -> None:
         try:
             pdh = ctypes.WinDLL("pdh", use_last_error=True)
-            pdh.PdhOpenQueryW.argtypes = [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhOpenQueryW.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.c_size_t,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
             pdh.PdhOpenQueryW.restype = wintypes.LONG
-            pdh.PdhAddEnglishCounterW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(wintypes.HANDLE)]
+            pdh.PdhAddEnglishCounterW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.LPCWSTR,
+                ctypes.c_size_t,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
             pdh.PdhAddEnglishCounterW.restype = wintypes.LONG
             pdh.PdhCollectQueryData.argtypes = [wintypes.HANDLE]
             pdh.PdhCollectQueryData.restype = wintypes.LONG
-            pdh.PdhGetFormattedCounterValue.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(PDH_FMT_COUNTERVALUE)]
+            pdh.PdhGetFormattedCounterValue.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+                ctypes.POINTER(PDH_FMT_COUNTERVALUE),
+            ]
             pdh.PdhGetFormattedCounterValue.restype = wintypes.LONG
             pdh.PdhCloseQuery.argtypes = [wintypes.HANDLE]
             pdh.PdhCloseQuery.restype = wintypes.LONG
@@ -226,7 +252,9 @@ class WindowsSampler:
             self.pdh_query = query
             for name, path in PDH_COUNTER_PATHS.items():
                 counter = wintypes.HANDLE()
-                status = pdh.PdhAddEnglishCounterW(query, path, 0, ctypes.byref(counter))
+                status = pdh.PdhAddEnglishCounterW(
+                    query, path, 0, ctypes.byref(counter)
+                )
                 if status == 0:
                     self.pdh_counters[name] = counter
                 else:
@@ -235,7 +263,9 @@ class WindowsSampler:
                         f"(status 0x{int(status) & 0xFFFFFFFF:08X})",
                         file=sys.stderr,
                     )
-            pdh.PdhCollectQueryData(query)  # prime rate counters; first values may be unavailable
+            pdh.PdhCollectQueryData(
+                query
+            )  # prime rate counters; first values may be unavailable
         except (AttributeError, OSError) as exc:
             print(f"sample_memory.py: PDH counters unavailable: {exc}", file=sys.stderr)
             if self.pdh_query is not None:
@@ -248,9 +278,15 @@ class WindowsSampler:
         return sorted(self.pdh_counters)
 
     def _counter_values(self) -> dict:
-        result = {name: None for name in (
-            "pages_input_per_sec", "page_reads_per_sec", "disk_read_bytes_per_sec", "disk_read_latency_ms"
-        )}
+        result = {
+            name: None
+            for name in (
+                "pages_input_per_sec",
+                "page_reads_per_sec",
+                "disk_read_bytes_per_sec",
+                "disk_read_latency_ms",
+            )
+        }
         if self.pdh_query is None:
             return result
         if self.pdh.PdhCollectQueryData(self.pdh_query) != 0:
@@ -261,18 +297,26 @@ class WindowsSampler:
         for name, counter in self.pdh_counters.items():
             value = PDH_FMT_COUNTERVALUE()
             counter_type = wintypes.DWORD()
-            if self.pdh.PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, ctypes.byref(counter_type), ctypes.byref(value)) == 0:
-                if value.CStatus in (PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA):
-                    number = float(value.Value.doubleValue)
-                    if math.isfinite(number):
-                        result[name] = number * 1000.0 if name == "disk_read_latency_ms" else number
+            if self.pdh.PdhGetFormattedCounterValue(
+                counter,
+                PDH_FMT_DOUBLE,
+                ctypes.byref(counter_type),
+                ctypes.byref(value),
+            ) == 0 and value.CStatus in (PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA):
+                number = float(value.Value.doubleValue)
+                if math.isfinite(number):
+                    result[name] = (
+                        number * 1000.0 if name == "disk_read_latency_ms" else number
+                    )
         return result
 
     def sample(self) -> dict:
         status = MEMORYSTATUSEX()
         status.dwLength = ctypes.sizeof(status)
         if not self.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            raise ctypes.WinError(ctypes.get_last_error(), "GlobalMemoryStatusEx failed")
+            raise ctypes.WinError(
+                ctypes.get_last_error(), "GlobalMemoryStatusEx failed"
+            )
 
         performance = PERFORMANCE_INFORMATION()
         performance.cb = ctypes.sizeof(performance)
@@ -281,8 +325,12 @@ class WindowsSampler:
 
         process = PROCESS_MEMORY_COUNTERS_EX()
         process.cb = ctypes.sizeof(process)
-        if not self.psapi.GetProcessMemoryInfo(self.process, ctypes.byref(process), process.cb):
-            raise ctypes.WinError(ctypes.get_last_error(), f"GetProcessMemoryInfo({self.pid}) failed")
+        if not self.psapi.GetProcessMemoryInfo(
+            self.process, ctypes.byref(process), process.cb
+        ):
+            raise ctypes.WinError(
+                ctypes.get_last_error(), f"GetProcessMemoryInfo({self.pid}) failed"
+            )
 
         page_size = int(performance.PageSize)
         commit_used = int(performance.CommitTotal) * page_size
@@ -290,7 +338,9 @@ class WindowsSampler:
         physical_available = int(performance.PhysicalAvailable) * page_size
         private_bytes = int(process.PrivateUsage or process.PagefileUsage)
         row = {
-            "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestamp_utc": datetime.now(timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z"),
             "pid": self.pid,
             "process_working_set_bytes": int(process.WorkingSetSize),
             "process_peak_working_set_bytes": int(process.PeakWorkingSetSize),
@@ -321,10 +371,15 @@ class WindowsSampler:
         self.close()
 
 
-def capture(pid: int, duration_sec: float, interval_ms: int, output: Path) -> tuple[list[dict], dict]:
+def capture(
+    pid: int, duration_sec: float, interval_ms: int, output: Path
+) -> tuple[list[dict], dict]:
     output.parent.mkdir(parents=True, exist_ok=True)
     rows: list[dict] = []
-    with WindowsSampler(pid) as sampler, output.open("w", newline="", encoding="utf-8") as handle:
+    with (
+        WindowsSampler(pid) as sampler,
+        output.open("w", newline="", encoding="utf-8") as handle,
+    ):
         writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
         handle.flush()
@@ -356,7 +411,11 @@ def capture(pid: int, duration_sec: float, interval_ms: int, output: Path) -> tu
         "metrics": summarize(rows),
     }
     summary_path = output.with_name(output.stem + ".summary.json")
-    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
+    summary_path.write_text(
+        json.dumps(summary, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     return rows, summary
 
 
@@ -364,12 +423,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Sample target-process memory and system commit/page-in pressure while a larp run is active."
     )
-    parser.add_argument("--pid", required=True, type=int, help="PID of the running larp.exe process")
-    parser.add_argument("--duration-sec", type=float, default=300.0, help="capture duration (default: 300)")
-    parser.add_argument("--interval-ms", type=int, default=1000, help="sample interval in milliseconds (default: 1000)")
-    parser.add_argument("--out", required=True, type=Path, help="CSV output path; a .summary.json is written beside it")
+    parser.add_argument(
+        "--pid", required=True, type=int, help="PID of the running larp.exe process"
+    )
+    parser.add_argument(
+        "--duration-sec",
+        type=float,
+        default=300.0,
+        help="capture duration (default: 300)",
+    )
+    parser.add_argument(
+        "--interval-ms",
+        type=int,
+        default=1000,
+        help="sample interval in milliseconds (default: 1000)",
+    )
+    parser.add_argument(
+        "--out",
+        required=True,
+        type=Path,
+        help="CSV output path; a .summary.json is written beside it",
+    )
     args = parser.parse_args(argv)
-    if args.pid <= 0 or not math.isfinite(args.duration_sec) or args.duration_sec <= 0 or args.interval_ms <= 0:
+    if (
+        args.pid <= 0
+        or not math.isfinite(args.duration_sec)
+        or args.duration_sec <= 0
+        or args.interval_ms <= 0
+    ):
         parser.error("--pid, --duration-sec and --interval-ms must be positive")
     try:
         rows, summary = capture(args.pid, args.duration_sec, args.interval_ms, args.out)
