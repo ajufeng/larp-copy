@@ -11,7 +11,7 @@ DEFAULT_REPO = "larpcity/larp"
 
 
 def git_supports_verbatim():
-    """Return whether the installed Git accepts patch-id --verbatim."""
+    """Return True/False for support, or None when the Git executable is missing."""
     try:
         result = subprocess.run(
             ["git", "patch-id", "--verbatim"],
@@ -22,8 +22,10 @@ def git_supports_verbatim():
             errors="replace",
             check=False,
         )
-    except OSError:
-        return False
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise RuntimeError(f"could not run git: {error}") from error
     return result.returncode == 0
 
 
@@ -31,15 +33,20 @@ def verbatim_patch_id(patch):
     """Return Git's verbatim patch-id, or None for an empty/unhashable diff."""
     if not patch.strip():
         return None
-    result = subprocess.run(
-        ["git", "patch-id", "--verbatim"],
-        input=patch,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "patch-id", "--verbatim"],
+            input=patch,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("git executable not found") from None
+    except OSError as error:
+        raise RuntimeError(f"could not run git: {error}") from error
     if result.returncode:
         detail = result.stderr.strip() or f"exit code {result.returncode}"
         raise RuntimeError(f"git patch-id failed: {detail}")
@@ -64,14 +71,19 @@ def compare_diffs(diffs):
 
 
 def fetch_diff(repo, number):
-    result = subprocess.run(
-        ["gh", "pr", "diff", str(number), "--repo", repo],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["gh", "pr", "diff", str(number), "--repo", repo],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("GitHub CLI executable 'gh' not found") from None
+    except OSError as error:
+        raise RuntimeError(f"could not run gh for PR #{number}: {error}") from error
     if result.returncode:
         detail = result.stderr.strip() or f"exit code {result.returncode}"
         raise RuntimeError(f"gh pr diff #{number} failed: {detail}")
@@ -114,10 +126,13 @@ def main(argv=None):
         parser.error("--pr needs at least two PR numbers")
     if len(set(args.pr)) != len(args.pr):
         parser.error("--pr numbers must be unique")
-    if not git_supports_verbatim():
-        print("Git 2.39 or newer is required for `git patch-id --verbatim`.", file=sys.stderr)
-        return 1
     try:
+        supports_verbatim = git_supports_verbatim()
+        if supports_verbatim is None:
+            raise RuntimeError("git executable not found; install Git 2.39 or newer.")
+        if not supports_verbatim:
+            print("Git 2.39 or newer is required for `git patch-id --verbatim`.", file=sys.stderr)
+            return 1
         diffs = {number: fetch_diff(args.repo, number) for number in args.pr}
         result = compare_diffs(diffs)
     except RuntimeError as error:

@@ -114,6 +114,23 @@ class CompatibilityTests(unittest.TestCase):
         fetch_diff.assert_not_called()
         self.assertIn("Git 2.39 or newer", stderr.getvalue())
 
+    def test_main_reports_missing_git_executable_without_calling_it_old_git(self):
+        stderr = io.StringIO()
+        with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("git")):
+            with mock.patch("sys.stderr", stderr):
+                self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
+        self.assertIn("git executable not found", stderr.getvalue())
+        self.assertNotIn("Git 2.39 or newer is required", stderr.getvalue())
+
+    def test_main_reports_missing_gh_executable_without_a_traceback(self):
+        stderr = io.StringIO()
+        with mock.patch.object(patch_duplicates, "git_supports_verbatim", return_value=True):
+            with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("gh")):
+                with mock.patch("sys.stderr", stderr):
+                    self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
+        self.assertIn("GitHub CLI executable 'gh' not found", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
