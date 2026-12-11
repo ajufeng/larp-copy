@@ -9,6 +9,8 @@ an authenticated `gh`.
     python pr_groups.py --json          # groups as lists of PR numbers
     python -m unittest
 
+The Python Tools (unit tests) CI job runs this suite on pull requests.
+
 Two open PRs on the same base branch are related when they:
 
 - share a commit (one is stacked on the other);
