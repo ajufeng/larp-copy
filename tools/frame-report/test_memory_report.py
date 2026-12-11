@@ -135,6 +135,35 @@ class MemoryReportTests(unittest.TestCase):
                 self.assertEqual(summary["peak_private_commit_mb"], 300)
                 self.assertEqual(summary["peak_card_buffers_mb"], 256)
 
+    def test_cli_reassembles_79_column_private_boundary_in_supported_encodings(self):
+        record = memory_line("2026-12-07T19:00:00.123456Z", 12345, 2000, 3000, 4000)
+        chunks = tee_wrap(record)
+        self.assertTrue(chunks[0].endswith("MB private"), chunks[0])
+        self.assertTrue(chunks[1].startswith("("), chunks[1])
+        wrapped = "\r\n".join(chunks) + "\r\n"
+        logs = {
+            "utf-8": wrapped.encode("utf-8"),
+            "utf-8 with a mark": b"\xef\xbb\xbf" + wrapped.encode("utf-8"),
+            "utf-16 le": b"\xff\xfe" + wrapped.encode("utf-16-le"),
+            "utf-16 be": b"\xfe\xff" + wrapped.encode("utf-16-be"),
+        }
+        for name, data in logs.items():
+            with self.subTest(log=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                log = root / "run.log"
+                output = root / "memory"
+                log.write_bytes(data)
+                result = subprocess.run(
+                    [sys.executable, memory_report.__file__, log,
+                     "2026-12-07T19:00:00Z", "2026-12-07T19:01:00Z", output],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                summary = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["samples"], 1)
+                self.assertEqual(summary["peak_private_commit_mb"], 12345)
+                self.assertEqual(summary["peak_working_set_mb"], 2000)
+
     def test_versioned_captures_keep_the_full_output_stem(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
