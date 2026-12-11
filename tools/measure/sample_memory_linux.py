@@ -363,7 +363,7 @@ def run_capture(
                     now - last_smaps_at if last_smaps_at is not None else None,
                 )
             except OSError as exc:
-                if isinstance(exc, FileNotFoundError):
+                if isinstance(exc, (FileNotFoundError, ProcessLookupError)):
                     stop_reason = "process_exited"
                     break
                 raise

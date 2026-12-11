@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import sys
 import tempfile
@@ -245,6 +246,50 @@ class ProcfsParserTests(unittest.TestCase):
             with output.open(encoding="utf-8", newline="") as stream:
                 self.assertEqual(next(csv.reader(stream)), list(sampler.CSV_FIELDS))
             self.assertTrue(output.with_name("exited.summary.json").is_file())
+
+    def test_run_capture_preserves_rows_when_process_exits_during_status_read(self):
+        with tempfile.TemporaryDirectory(prefix="larp-procfs-esrch-") as temp:
+            root = Path(temp) / "proc"
+            root.mkdir()
+            process = self._write_proc_fixture(root)
+            output = Path(temp) / "esrch.csv"
+            original_read_text = Path.read_text
+            status_reads = 0
+
+            def read_text(path, *args, **kwargs):
+                nonlocal status_reads
+                if path == process / "status":
+                    status_reads += 1
+                    if status_reads == 2:
+                        raise ProcessLookupError(errno.ESRCH, "No such process")
+                return original_read_text(path, *args, **kwargs)
+
+            class FakeClock:
+                def __init__(self):
+                    self.now = 100.0
+
+                def monotonic(self):
+                    return self.now
+
+                def sleep(self, seconds):
+                    self.now += seconds
+
+            clock = FakeClock()
+            with patch.object(Path, "read_text", new=read_text), patch.object(
+                sampler.time, "monotonic", clock.monotonic
+            ), patch.object(sampler.time, "sleep", clock.sleep):
+                summary = sampler.run_capture(
+                    1234, output, duration_sec=0.025, interval_sec=0.01,
+                    smaps_interval_sec=1.0, proc_root=root,
+                )
+
+            with output.open(encoding="utf-8", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(summary["samples"], 1)
+            self.assertEqual(summary["stop_reason"], "process_exited")
+            self.assertTrue(summary["process_exited"])
+            self.assertTrue(output.with_name("esrch.summary.json").is_file())
 
 
 if __name__ == "__main__":
