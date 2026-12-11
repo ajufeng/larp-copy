@@ -356,6 +356,16 @@ check "using_radv: AMD with VK_ICD_FILENAMES=amd_pro_icd64.json is non-RADV" \
   "$(using_radv_env "$drm_amd" "$icd_both" "VK_ICD_FILENAMES=$icd_pro_only/amd_pro_icd64.json")" no
 check "using_radv: VK_DRIVER_FILES (RADV) supersedes VK_ICD_FILENAMES (AMDVLK)" \
   "$(using_radv_env "$drm_amd" "$icd_both" "VK_DRIVER_FILES=$icd_radv/radeon_icd.json" "VK_ICD_FILENAMES=$icd_both/amd_icd64.json")" yes
+check "using_radv: VK_DRIVER_FILES (RADV) supersedes the AMDVLK hint" \
+  "$(using_radv_env "$drm_amd" "$icd_both" "VK_DRIVER_FILES=$icd_radv/radeon_icd.json" AMD_VULKAN_ICD=AMDVLK)" yes
+check "using_radv: VK_DRIVER_FILES (AMDGPU-PRO) supersedes the RADV hint" \
+  "$(using_radv_env "$drm_amd" "$icd_both" "VK_DRIVER_FILES=$icd_pro_only/amd_pro_icd64.json" AMD_VULKAN_ICD=RADV)" no
+check "using_radv: VK_ICD_FILENAMES (RADV) supersedes the PRO hint" \
+  "$(using_radv_env "$drm_amd" "$icd_both" "VK_ICD_FILENAMES=$icd_radv/radeon_icd.json" AMD_VULKAN_ICD=PRO)" yes
+check "using_radv: VK_ICD_FILENAMES (AMDGPU-PRO) supersedes the RADV hint" \
+  "$(using_radv_env "$drm_amd" "$icd_both" "VK_ICD_FILENAMES=$icd_pro_only/amd_pro_icd64.json" AMD_VULKAN_ICD=RADV)" no
+check "using_radv: an empty VK_DRIVER_FILES supersedes VK_ICD_FILENAMES" \
+  "$(using_radv_env "$drm_amd" "$icd_both" VK_DRIVER_FILES= "VK_ICD_FILENAMES=$icd_radv/radeon_icd.json")" no
 check "using_radv: AMD with only amd_pro_icd64.json installed is non-RADV" \
   "$(using_radv_env "$drm_amd" "$icd_pro_only")" no
 check "using_radv: AMD custom manifest referencing libvulkan_radeon.so is RADV" \
@@ -379,6 +389,9 @@ check "AMD non-RADV (AMD_VULKAN_ICD=PRO): older proton-cachyos-slr is not skippe
   "$(pick "$home" amd "" AMD_VULKAN_ICD=PRO)" "$cachy"
 check "AMD non-RADV (VK_DRIVER_FILES=amd_icd64.json): older proton-cachyos-slr is not skipped" \
   "$(pick "$home" amd "" "VK_DRIVER_FILES=$icd_both/amd_icd64.json")" "$cachy"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+check "AMD: loader-pinned RADV skips older CachyOS in FSR 4 discovery despite an AMDVLK hint" \
+  "$(pick "$home" amd "" "VK_DRIVER_FILES=$icd_radv/radeon_icd.json" AMD_VULKAN_ICD=AMDVLK)" "$experimental"
 
 home="$(fake_empty_home)"
 rm -f "$home/icd.d/radeon_icd.json"
@@ -392,6 +405,9 @@ check "AMD non-RADV (AMDVLK-only ICD dir): fallback picks older proton-cachyos-s
   "$got" "$cachy"
 check "AMD non-RADV (AMDVLK-only ICD dir): no RADV skip note on stderr" \
   "$([[ ! -s "$err_file" ]] && printf yes || printf no)" "yes"
+fake_proton "$cachy" no-switch
+got="$(pick "$home" amd "" "VK_ICD_FILENAMES=$icd_radv/radeon_icd.json" AMD_VULKAN_ICD=AMDVLK 2>/dev/null || true)"
+check "AMD: loader-pinned RADV skips older CachyOS in fallback despite an AMDVLK hint" "$got" ""
 
 # --- Mixed AMD + NVIDIA sysfs adapter set ----------------------------------
 

@@ -158,18 +158,10 @@ larp_using_radv() {
   local gpu="${1:-$(larp_detect_gpu)}"
   [[ "$gpu" == "amd" ]] || return 1
 
-  # Explicit AMD Vulkan ICD selection (e.g. AMD_VULKAN_ICD=AMDVLK or PRO).
-  if [[ -n "${AMD_VULKAN_ICD:-}" ]]; then
-    local icd_choice="${AMD_VULKAN_ICD,,}"
-    if [[ "$icd_choice" != "radv" ]]; then
-      return 1
-    fi
-  fi
-
-  # Explicit Vulkan loader driver list (VK_DRIVER_FILES supersedes
-  # VK_ICD_FILENAMES per the Vulkan loader specification).
-  local driver_files="${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}}"
-  if [[ -n "$driver_files" ]]; then
+  # The Vulkan loader's manifest override takes precedence over driver hints.
+  # VK_DRIVER_FILES replaces VK_ICD_FILENAMES even when it is set to empty.
+  if [[ -v VK_DRIVER_FILES || -v VK_ICD_FILENAMES ]]; then
+    local driver_files="${VK_DRIVER_FILES-${VK_ICD_FILENAMES-}}"
     local -a entries=()
     local entry
     IFS=':' read -r -a entries <<< "$driver_files" || true
@@ -182,7 +174,13 @@ larp_using_radv() {
     return 1
   fi
 
-  # No explicit driver override: inspect installed Vulkan ICD manifests.
+  # Without a loader override, honor an explicit non-RADV AMD driver hint.
+  local icd_choice="${AMD_VULKAN_ICD:-}"
+  if [[ -n "$icd_choice" && "${icd_choice,,}" != "radv" ]]; then
+    return 1
+  fi
+
+  # Inspect installed Vulkan ICD manifests for automatic driver discovery.
   # linux/run.sh defaults AMD_VULKAN_ICD to RADV, so RADV is active whenever a
   # RADV manifest is present; treat the host as non-RADV when AMDVLK or
   # AMDGPU-PRO manifests exist without any RADV manifest.
