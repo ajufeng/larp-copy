@@ -24,8 +24,6 @@ pub const SHADER_DISK_CACHE_UNLIMITED: u32 = u32::MAX;
 pub const MIN_DXCACHE_MB: u32 = 4096;
 /// Maximum finite shader disk-cache cap accepted when configuring a profile (MiB).
 pub const MAX_DXCACHE_MB: u32 = 1_048_576;
-/// NVIDIA's global driver profile.
-const GLOBAL_PROFILE: &str = "_GLOBAL_DRIVER_PROFILE";
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
@@ -46,13 +44,13 @@ const SETTING_NOT_FOUND: i32 = -160;
 const PROFILE_NOT_FOUND: i32 = -163;
 const EXECUTABLE_NOT_FOUND: i32 = -166;
 const INVALID_USER_PRIVILEGE: i32 = -137;
+const ACCESS_DENIED: i32 = -175;
 
 /// What a refused write of the driver's settings says to the user: NvAPI
-/// answers [`INVALID_USER_PRIVILEGE`] outside an administrator prompt, and
-/// depending on the driver it does so already at the first write (setting,
-/// profile, application), not only when the session is saved.
+/// can report a permissions error on the first write (setting, profile,
+/// application) or when saving the session.
 fn write_failed(call: &str, status: i32) -> anyhow::Error {
-    if status == INVALID_USER_PRIVILEGE {
+    if matches!(status, INVALID_USER_PRIVILEGE | ACCESS_DENIED) {
         anyhow::anyhow!(
             "{call}: the driver refused the change ({status}): run this from an administrator prompt (right-click Terminal or PowerShell, Run as administrator)"
         )
@@ -380,8 +378,7 @@ struct Api {
     load_settings: unsafe extern "C" fn(Session) -> i32,
     save_settings: unsafe extern "C" fn(Session) -> i32,
     find_profile: unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32,
-    // SAFETY: signature matches `NvAPI_DRS_GetBaseProfile(NvDRSSessionHandle, NvDRSProfileHandle*)`.
-    get_base_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
+    get_current_global_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
     create_profile: unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32,
     delete_profile: unsafe extern "C" fn(Session, Handle) -> i32,
     create_application: unsafe extern "C" fn(Session, Handle, *mut Application) -> i32,
@@ -424,6 +421,10 @@ impl Api {
         if status != OK {
             bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
         }
+        Self::bind(get)
+    }
+
+    fn bind(get: impl Fn(u32, &str) -> Result<*mut c_void>) -> Result<Self> {
         unsafe {
             Ok(Self {
                 create_session: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Session) -> i32>(get(0x0694_D52E, "NvAPI_DRS_CreateSession")?),
@@ -431,8 +432,7 @@ impl Api {
                 load_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0x375D_BD6B, "NvAPI_DRS_LoadSettings")?),
                 save_settings: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session) -> i32>(get(0xFCBC_7E14, "NvAPI_DRS_SaveSettings")?),
                 find_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *const u16, *mut Handle) -> i32>(get(0x7E4A_9A0B, "NvAPI_DRS_FindProfileByName")?),
-                // SAFETY: `get(0xDA84_66A0)` returns the non-null `NvAPI_DRS_GetBaseProfile` pointer with matching C ABI.
-                get_base_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0xDA84_66A0, "NvAPI_DRS_GetBaseProfile")?),
+                get_current_global_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Handle) -> i32>(get(0x617B_FF9F, "NvAPI_DRS_GetCurrentGlobalProfile")?),
                 create_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, *mut Profile, *mut Handle) -> i32>(get(0xCC17_6068, "NvAPI_DRS_CreateProfile")?),
                 delete_profile: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle) -> i32>(get(0x1709_3206, "NvAPI_DRS_DeleteProfile")?),
                 create_application: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Session, Handle, *mut Application) -> i32>(get(0x4347_A9DE, "NvAPI_DRS_CreateApplication")?),
@@ -447,10 +447,9 @@ impl Api {
 
 /// An open NvAPI DRS session.
 ///
-/// NvAPI DRS stages all profile, application, and setting mutations in memory
-/// inside the session until [`Drs::save`] (`NvAPI_DRS_SaveSettings`) succeeds;
-/// if any write fails before `save()`, [`Drop`] destroys the unsaved session
-/// and leaves persisted driver settings untouched.
+/// NvAPI DRS stages profile, application, and setting mutations in memory.
+/// [`Drs::save`] (`NvAPI_DRS_SaveSettings`) asks the driver to persist them.
+/// Dropping the session discards any changes that have not been persisted.
 struct Drs {
     api: Api,
     session: Session,
@@ -482,19 +481,12 @@ impl Drs {
         }
     }
 
-    fn base_profile(&self) -> Result<Handle> {
-        let mut handle: Handle = std::ptr::null_mut();
-        // SAFETY: `self.session` is a live loaded DRS session and `&mut handle` is a valid out-pointer.
-        match unsafe { (self.api.get_base_profile)(self.session, &mut handle) } {
-            OK => Ok(handle),
-            status => bail!("NvAPI_DRS_GetBaseProfile failed ({status})"),
-        }
-    }
-
     fn global_profile(&self) -> Result<Handle> {
-        match self.find_profile(GLOBAL_PROFILE)? {
-            Some(handle) => Ok(handle),
-            None => self.base_profile(),
+        let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: `self.session` is live and loaded, and `handle` is a valid out-pointer.
+        match unsafe { (self.api.get_current_global_profile)(self.session, &mut handle) } {
+            OK => Ok(handle),
+            status => bail!("NvAPI_DRS_GetCurrentGlobalProfile failed ({status})"),
         }
     }
 
@@ -870,9 +862,9 @@ pub fn status(extra: &[String]) -> Result<()> {
 }
 
 fn report_global_dxcache(drs: &Drs) -> Result<()> {
-    let base = drs.global_profile()?;
-    let cap = drs.dxcache_cap(base)?;
-    let dir = drs.dxcache_dir(base)?;
+    let global = drs.global_profile()?;
+    let cap = drs.dxcache_cap(global)?;
+    let dir = drs.dxcache_dir(global)?;
     if let Some(dir) = dir {
         println!(
             "global NVIDIA shader disk cache: cap {}, dir \"{dir}\"",
@@ -959,8 +951,8 @@ fn validate_install_options(opts: &InstallOptions) -> Result<()> {
 /// NvAPI DRS stages all profile, application, and setting mutations in memory
 /// until [`DrsBackend::save`] (`NvAPI_DRS_SaveSettings`) succeeds; any `Err`
 /// from pre-flight checks, `create_profile`, `set_*`, or `add_app` aborts
-/// before `save()`. `Drop for Drs` discards the unsaved session after an error
-/// from staging or saving. Advisory queries after a successful save are best effort.
+/// before `save()`. Save errors propagate and the session is discarded. Advisory
+/// queries after a successful save are best effort.
 fn install_with<B: DrsBackend>(
     drs: &mut B,
     opts: &InstallOptions,
@@ -1072,6 +1064,62 @@ pub fn remove() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_cap_uses_current_global_profile_instead_of_base() -> Result<()> {
+        unsafe extern "C" fn current_global(_: Session, profile: *mut Handle) -> i32 {
+            unsafe { *profile = std::ptr::without_provenance_mut(1) };
+            OK
+        }
+        unsafe extern "C" fn base(_: Session, profile: *mut Handle) -> i32 {
+            unsafe { *profile = std::ptr::without_provenance_mut(2) };
+            OK
+        }
+        unsafe extern "C" fn find(_: Session, _: *const u16, _: *mut Handle) -> i32 {
+            PROFILE_NOT_FOUND
+        }
+        unsafe extern "C" fn cap(_: Session, profile: Handle, id: u32, setting: *mut Setting) -> i32 {
+            let mb: u32 = match (profile.addr(), id) {
+                (1, SHADER_DISK_CACHE_MAX_SIZE_SETTING) => 8192,
+                (2, SHADER_DISK_CACHE_MAX_SIZE_SETTING) => 4096,
+                _ => return SETTING_NOT_FOUND,
+            };
+            let setting = unsafe { &mut *setting };
+            setting.kind = NVDRS_DWORD_TYPE;
+            setting.current[..4].copy_from_slice(&mb.to_le_bytes());
+            OK
+        }
+        unsafe extern "C" fn destroy(_: Session) -> i32 {
+            OK
+        }
+        // Only the profile queries and session teardown are exercised by this fixture.
+        extern "C" fn unused() -> ! {
+            std::process::abort()
+        }
+
+        let api = Api::bind(|id, _| {
+            Ok(match id {
+                0x617B_FF9F => current_global as *mut c_void,
+                0xDA84_66A0 => base as *mut c_void,
+                0x7E4A_9A0B => find as *mut c_void,
+                0x73BF_8338 => cap as *mut c_void,
+                0xDAD9_CFF8 => destroy as *mut c_void,
+                _ => unused as *mut c_void,
+            })
+        })?;
+        let drs = Drs { api, session: std::ptr::null_mut() };
+        assert_eq!(drs.global_dxcache_cap()?, Some(8192));
+        Ok(())
+    }
+
+    #[test]
+    fn permission_errors_on_save_suggest_elevation() {
+        for status in [INVALID_USER_PRIVILEGE, ACCESS_DENIED] {
+            let error = write_failed("NvAPI_DRS_SaveSettings", status).to_string();
+            assert!(error.contains("administrator prompt"));
+            assert!(error.contains(&status.to_string()));
+        }
+    }
 
     #[test]
     fn status_distinguishes_two_installations_from_the_bare_name() {
