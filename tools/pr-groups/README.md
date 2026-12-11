@@ -9,6 +9,8 @@ an authenticated `gh`.
     python pr_groups.py --json          # groups as lists of PR numbers
     python -m unittest
 
+The Python Tools (unit tests) CI job runs this suite on pull requests.
+
 Two open PRs on the same base branch are related when they:
 
 - share a commit (one is stacked on the other);
@@ -46,7 +48,9 @@ Compare a related set of open PRs without changing branches or repository state:
     python patch_duplicates.py --pr 2507 2505 2469
     python patch_duplicates.py --pr 2507 2505 2469 --json
 
-The tool runs `gh pr diff` and groups matching `git patch-id --verbatim` values while preserving whitespace. Matches are candidates only: patch IDs preserve whitespace but do not compare all context, so inspect the complete diffs before deciding.
-It is deliberately read-only and requires at least two explicit PR numbers; it
-never closes PRs or assumes that different patch IDs mean changes are unrelated.
-Patch IDs are a triage hint, not a substitute for comparing the actual diffs and reviewing source.
+Requires Git 2.39+ (the `git patch-id --verbatim` option) and an authenticated `gh` CLI.
+The tool runs `gh pr diff` and hashes each complete textual PR diff as one patch, preserving whitespace. It detects exact whole-diff copies after rebase or cherry-pick even when commit hashes and PR metadata differ; it does not detect partial overlap when one PR contains additional changes.
+GitHub's textual diff does not include binary payloads. A PR with binary assets plus identical text hunks can therefore appear as a candidate match even when the binary assets differ.
+It is deliberately read-only and requires at least two explicit PR numbers; it never closes PRs or assumes that different patch IDs mean changes are unrelated. Matches are candidates only: inspect the complete diffs before deciding.
+
+Exit codes: `0` no matching patch IDs; `1` Git/GitHub/runtime error; `2` invalid arguments; `3` one or more matching patch IDs found.

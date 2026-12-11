@@ -160,6 +160,45 @@ jobs:
           done
           exit "$status"
 
+  python-tools:
+    name: Python Tools (unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install frame comparator dependencies
+        if: hashFiles('tools/frame-compare/requirements.txt') != ''
+        run: python -m pip install --disable-pip-version-check -r tools/frame-compare/requirements.txt
+
+      - name: Run PR group tests
+        if: hashFiles('tools/pr-groups/test_*.py') != ''
+        working-directory: tools/pr-groups
+        run: |
+          modules=$(find . -maxdepth 1 -type f -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | sort)
+          if [ -z "$modules" ]; then
+            echo "No PR-group test modules found despite the file check." >&2
+            exit 1
+          fi
+          python -m unittest -v $modules
+
+      - name: Run frame comparator tests
+        if: hashFiles('tools/frame-compare/test_*.py') != ''
+        working-directory: tools/frame-compare
+        run: |
+          modules=$(find . -maxdepth 1 -type f -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | sort)
+          if [ -z "$modules" ]; then
+            echo "No frame-comparator test modules found despite the file check." >&2
+            exit 1
+          fi
+          python -m unittest -v $modules
+
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene

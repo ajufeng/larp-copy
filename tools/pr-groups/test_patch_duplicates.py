@@ -1,6 +1,14 @@
+import io
 import unittest
+from unittest import mock
 
 import patch_duplicates
+
+
+REQUIRES_VERBATIM = unittest.skipUnless(
+    patch_duplicates.git_supports_verbatim(),
+    "requires Git 2.39+ (`git patch-id --verbatim`)",
+)
 
 
 PATCH_A = """diff --git a/src/value.rs b/src/value.rs
@@ -34,6 +42,7 @@ index 1111111..2222222 100644
 """
 
 
+@REQUIRES_VERBATIM
 class PatchIdTests(unittest.TestCase):
     def test_empty_diff_has_no_patch_id(self):
         self.assertIsNone(patch_duplicates.verbatim_patch_id(""))
@@ -55,6 +64,7 @@ class PatchIdTests(unittest.TestCase):
         )
 
 
+@REQUIRES_VERBATIM
 class CompareTests(unittest.TestCase):
     def test_groups_matching_patch_id_candidates(self):
         result = patch_duplicates.compare_diffs({
@@ -76,8 +86,50 @@ class CompareTests(unittest.TestCase):
 
     def test_report_warns_that_patch_ids_are_not_semantic_proof(self):
         report = patch_duplicates.render_report(patch_duplicates.compare_diffs({10: PATCH_A, 11: PATCH_A_MOVED}))
-        self.assertIn("do not compare all context", report)
+        self.assertIn("do not prove semantic equivalence", report)
+        self.assertIn("does not detect partial overlap", report)
         self.assertIn("#10, #11", report)
+
+
+@REQUIRES_VERBATIM
+class MainTests(unittest.TestCase):
+    def test_main_returns_three_when_matching_prs_are_found(self):
+        with mock.patch.object(patch_duplicates, "fetch_diff", side_effect=[PATCH_A, PATCH_A_MOVED]):
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 3)
+
+    def test_main_returns_zero_when_no_matching_prs_are_found(self):
+        with mock.patch.object(patch_duplicates, "fetch_diff", side_effect=[PATCH_A, PATCH_OTHER]):
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 0)
+
+
+class CompatibilityTests(unittest.TestCase):
+    def test_main_reports_old_git_before_fetching_prs(self):
+        stderr = io.StringIO()
+        with mock.patch.object(patch_duplicates, "git_supports_verbatim", return_value=False):
+            with mock.patch.object(patch_duplicates, "fetch_diff") as fetch_diff:
+                with mock.patch("sys.stderr", stderr):
+                    self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
+        fetch_diff.assert_not_called()
+        self.assertIn("Git 2.39 or newer", stderr.getvalue())
+
+    def test_main_reports_missing_git_executable_without_calling_it_old_git(self):
+        stderr = io.StringIO()
+        with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("git")):
+            with mock.patch("sys.stderr", stderr):
+                self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
+        self.assertIn("git executable not found", stderr.getvalue())
+        self.assertNotIn("Git 2.39 or newer is required", stderr.getvalue())
+
+    def test_main_reports_missing_gh_executable_without_a_traceback(self):
+        stderr = io.StringIO()
+        with mock.patch.object(patch_duplicates, "git_supports_verbatim", return_value=True):
+            with mock.patch("patch_duplicates.subprocess.run", side_effect=FileNotFoundError("gh")):
+                with mock.patch("sys.stderr", stderr):
+                    self.assertEqual(patch_duplicates.main(["--pr", "10", "11"]), 1)
+        self.assertIn("GitHub CLI executable 'gh' not found", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":
