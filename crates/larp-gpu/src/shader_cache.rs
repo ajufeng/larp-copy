@@ -67,6 +67,7 @@ struct SettingsKeyInputs<'a> {
     shader_opt: u32,
     loop_report: bool,
     mesh_edge_flags: bool,
+    ps_keep_waterfall: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -150,6 +151,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.mesh_edge_flags {
         hash_tagged(hash, b"opt", b"mesh_edge_flags", &[1]);
     }
+    if settings.ps_keep_waterfall {
+        hash_tagged(hash, b"opt", b"ps_keep_waterfall", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -195,6 +199,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         shader_opt: larp_shader::emit::shader_opt(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
+        ps_keep_waterfall: larp_shader::emit::ps_keep_waterfall_enabled(),
         extra_switches: &extra_switches,
     };
     f(&settings)

@@ -85,6 +85,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         shader_opt: 0x7f,
         loop_report: false,
         mesh_edge_flags: false,
+        ps_keep_waterfall: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }
