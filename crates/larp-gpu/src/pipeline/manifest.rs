@@ -550,6 +550,9 @@ fn translation_settings_of(float_bits: u32, native16: bool) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     // `LARP_HOST_NATIVE16`: likewise hashed by the shader cache.
     hash.update(&[u8::from(native16)]);
+    if larp_shader::emit::ps_keep_waterfall_enabled() {
+        hash.update(b"ps_keep_waterfall");
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {

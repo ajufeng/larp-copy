@@ -124,8 +124,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_float_bits, host_native16, host_nvidia, host_uses_wave32, set_host_max_wave,
-    set_host_native16, set_host_nvidia,
+    host_float_bits, host_native16, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled,
+    set_host_max_wave, set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -204,6 +204,8 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
+///   512 backward guarded-demand simplification (opt-in; `639` enables it
+///   with the established passes).
 ///   1024 native SM 6.2 16-bit float ops where the host supports them.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
@@ -222,7 +224,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL & !bitcode::opt::HOIST, |n| n & bitcode::opt::ALL)
+    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
