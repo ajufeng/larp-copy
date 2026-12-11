@@ -28,8 +28,10 @@ class CompareMemoryTests(unittest.TestCase):
         before = summary(
             {
                 "peak_process_private_mib": 4500.0,
+                "peak_process_private_working_set_mib": 3200.0,
                 "min_commit_headroom_mib": 6000.0,
                 "peak_pages_input_per_sec": 12.0,
+                "peak_page_reads_per_sec": 6.0,
                 "peak_disk_read_mib_per_sec": 75.0,
                 "process_page_faults_delta": 1000,
             }
@@ -37,8 +39,10 @@ class CompareMemoryTests(unittest.TestCase):
         after = summary(
             {
                 "peak_process_private_mib": 4200.0,
+                "peak_process_private_working_set_mib": 3000.0,
                 "min_commit_headroom_mib": 7200.0,
                 "peak_pages_input_per_sec": 3.0,
+                "peak_page_reads_per_sec": 1.5,
                 "peak_disk_read_mib_per_sec": 90.0,
                 "process_page_faults_delta": 1500,
             }
@@ -46,8 +50,12 @@ class CompareMemoryTests(unittest.TestCase):
 
         metrics = {item["key"]: item for item in cm.compare(before, after)["metrics"]}
         self.assertEqual(metrics["peak_process_private_mib"]["assessment"], "better")
+        self.assertEqual(
+            metrics["peak_process_private_working_set_mib"]["assessment"], "better"
+        )
         self.assertEqual(metrics["min_commit_headroom_mib"]["assessment"], "better")
-        self.assertEqual(metrics["peak_pages_input_per_sec"]["assessment"], "better")
+        self.assertEqual(metrics["peak_pages_input_per_sec"]["assessment"], "observe")
+        self.assertEqual(metrics["peak_page_reads_per_sec"]["assessment"], "observe")
         self.assertEqual(metrics["peak_disk_read_mib_per_sec"]["assessment"], "observe")
         self.assertEqual(metrics["process_page_faults_delta"]["assessment"], "observe")
         self.assertEqual(metrics["peak_process_private_mib"]["delta"], -300.0)
@@ -73,6 +81,28 @@ class CompareMemoryTests(unittest.TestCase):
         self.assertTrue(any("duration" in warning.lower() for warning in warnings))
         self.assertTrue(any("interval" in warning.lower() for warning in warnings))
 
+    def test_sample_coverage_warns_when_capture_is_incomplete(self):
+        before = summary({}, duration=300, interval=1000)
+        after = summary({}, duration=315, interval=1000)
+        after["metrics"]["samples"] = 240
+
+        warnings = cm.compare(before, after)["warnings"]
+
+        self.assertTrue(
+            any("sample coverage" in warning.lower() for warning in warnings)
+        )
+
+    def test_sample_coverage_is_normalized_for_different_durations(self):
+        before = summary({}, duration=300, interval=1000)
+        after = summary({}, duration=600, interval=1000)
+        after["metrics"]["samples"] = 600
+
+        warnings = cm.compare(before, after)["warnings"]
+
+        self.assertFalse(
+            any("sample coverage" in warning.lower() for warning in warnings)
+        )
+
     def test_loader_rejects_wrong_schema_non_finite_and_negative_metrics(self):
         with tempfile.TemporaryDirectory(prefix="larp-compare-memory-") as directory:
             path = Path(directory) / "summary.json"
@@ -90,11 +120,25 @@ class CompareMemoryTests(unittest.TestCase):
             before = Path(directory) / "before.json"
             after = Path(directory) / "after.json"
             before.write_text(
-                json.dumps(summary({"peak_process_private_mib": 1000.0})),
+                json.dumps(
+                    summary(
+                        {
+                            "peak_process_private_mib": 1000.0,
+                            "peak_process_private_working_set_mib": 700.0,
+                        }
+                    )
+                ),
                 encoding="utf-8",
             )
             after.write_text(
-                json.dumps(summary({"peak_process_private_mib": 800.0})),
+                json.dumps(
+                    summary(
+                        {
+                            "peak_process_private_mib": 800.0,
+                            "peak_process_private_working_set_mib": 600.0,
+                        }
+                    )
+                ),
                 encoding="utf-8",
             )
 
@@ -103,6 +147,7 @@ class CompareMemoryTests(unittest.TestCase):
                 self.assertEqual(cm.main([str(before), str(after)]), 0)
             self.assertIn("after - before", output.getvalue().lower())
             self.assertIn("Peak process private", output.getvalue())
+            self.assertIn("Peak process private working set", output.getvalue())
 
             output = io.StringIO()
             with redirect_stdout(output):

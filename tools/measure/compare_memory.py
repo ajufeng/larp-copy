@@ -14,11 +14,17 @@ REPORT_SCHEMA_ID = "larp-memory-comparison@1"
 METRICS = (
     ("peak_process_working_set_mib", "Peak process working set", "MiB", "lower"),
     ("peak_process_private_mib", "Peak process private", "MiB", "lower"),
+    (
+        "peak_process_private_working_set_mib",
+        "Peak process private working set",
+        "MiB",
+        "lower",
+    ),
     ("peak_system_commit_mib", "Peak system commit", "MiB", "lower"),
     ("min_commit_headroom_mib", "Minimum commit headroom", "MiB", "higher"),
     ("min_physical_available_mib", "Minimum physical available", "MiB", "higher"),
-    ("peak_pages_input_per_sec", "Peak pages input/sec", "pages/s", "lower"),
-    ("peak_page_reads_per_sec", "Peak page reads/sec", "reads/s", "lower"),
+    ("peak_pages_input_per_sec", "Peak pages input/sec", "pages/s", "observe"),
+    ("peak_page_reads_per_sec", "Peak page reads/sec", "reads/s", "observe"),
     ("peak_disk_read_mib_per_sec", "Peak disk read", "MiB/s", "observe"),
     ("peak_disk_read_latency_ms", "Peak disk read latency", "ms", "lower"),
     ("process_page_faults_delta", "Process page faults", "faults", "observe"),
@@ -97,12 +103,18 @@ def compare(
         warnings.append(
             "Sample intervals differ; peak values are not directly comparable."
         )
-    if left_duration == right_duration and left_interval == right_interval:
-        if min(left_samples, right_samples) == 0:
-            warnings.append("At least one capture contains no samples.")
-        elif max(left_samples, right_samples) / min(left_samples, right_samples) > 1.10:
+    if left_samples == 0 or right_samples == 0:
+        warnings.append("At least one capture contains no samples.")
+    else:
+        left_coverage = left_samples * left_interval / (left_duration * 1000.0)
+        right_coverage = right_samples * right_interval / (right_duration * 1000.0)
+        if (
+            max(left_coverage, right_coverage) / min(left_coverage, right_coverage)
+            > 1.10
+        ):
             warnings.append(
-                "Sample counts differ by more than 10%; check capture completeness."
+                "Sample coverage differs by more than 10% relative to duration and interval; "
+                "check capture completeness."
             )
     if left_samples < 2 or right_samples < 2:
         warnings.append("At least one capture has fewer than two samples.")
