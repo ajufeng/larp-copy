@@ -944,10 +944,12 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    NEEDS.take();
     loop {
-        // The kills and split-join needs are counted for the attempt that stands, not for each one tried.
+        // The kills are counted for the attempt that stands, not for each one tried.
+        // Keep NEEDS accumulated across Stop::Retry attempts so a cached `bad` entry
+        // failing with LANE_MASK does not lose the block recorded before the retry.
         LIVE_QUADS.set([0; 2]);
-        NEEDS.take();
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
