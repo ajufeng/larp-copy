@@ -65,7 +65,7 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
 
-The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it.
+The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it. The keyboard-layout export regression similarly sets `LARP_TEST_LAYOUT_LABELS_CASE` only in its isolated child test process to select the fixture; it is not a runtime setting and must not be put in `user.env`. This temporary selector is planned for removal when the regression moves into the standard test harness.
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
