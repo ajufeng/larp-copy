@@ -357,16 +357,16 @@ fn status_names(own: &str, extra: &[String]) -> Result<Vec<String>> {
 type Session = *mut c_void;
 type Handle = *mut c_void;
 
-struct MatchedApp {
-    profile: Handle,
+struct MatchedApp<H> {
+    profile: H,
     name: String,
 }
 
 /// Keep the path's match even if the basename used by `install` is ambiguous.
-fn effective_application(
+fn effective_application<H: Copy + PartialEq>(
     exe: &str,
-    mut find: impl FnMut(&str) -> Result<Option<MatchedApp>>,
-) -> Result<(Option<MatchedApp>, bool)> {
+    mut find: impl FnMut(&str) -> Result<Option<MatchedApp<H>>>,
+) -> Result<(Option<MatchedApp<H>>, bool)> {
     let effective = find(exe)?;
     let same_profile = exe.rsplit_once('\\').is_none_or(|(_, bare)| {
         find(bare).is_ok_and(|other| other.map(|a| a.profile) == effective.as_ref().map(|a| a.profile))
@@ -498,7 +498,7 @@ impl Drs {
         }
     }
 
-    fn application(&self, exe: &str) -> Result<Option<MatchedApp>> {
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Handle>>> {
         let name = unicode(exe);
         let mut handle: Handle = std::ptr::null_mut();
         let mut app = zeroed::<Application>();
@@ -508,39 +508,6 @@ impl Drs {
             EXECUTABLE_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_FindApplicationByName({exe}) failed ({status})"),
         }
-    }
-
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        self.application(exe)?.map(|a| Ok((a.profile, self.profile_name(a.profile)?))).transpose()
-    }
-
-    fn report_heap(&self, exe: &str, label: Option<&str>) -> Result<(Option<u32>, bool)> {
-        let (app, same_profile) = effective_application(exe, |key| self.application(key))?;
-        // A basename status row may be used to verify --mb, but never for a different profile.
-        let label = label.unwrap_or_else(|| if same_profile { exe.rsplit('\\').next().unwrap_or(exe) } else { exe });
-        let bytes = if let Some(app) = app {
-            let name = self.profile_name(app.profile)?;
-            let bytes = self.heap(app.profile)?;
-            let dir = self.dxcache_dir(app.profile)?;
-            let cap = self.dxcache_cap(app.profile)?;
-            println!(
-                "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}, dxcache dir {}, dxcache cap {}",
-                app.name,
-                describe(bytes),
-                describe_dxcache_dir(dir.as_deref()),
-                describe_dxcache_cap(cap, false),
-            );
-            bytes
-        } else {
-            println!(
-                "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
-            );
-            None
-        };
-        if !same_profile {
-            eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
-        }
-        Ok((bytes.map(heap_mib), same_profile))
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
@@ -697,11 +664,19 @@ impl Drop for Drs {
 }
 
 trait DrsBackend {
-    type ProfileHandle: Copy;
+    type ProfileHandle: Copy + PartialEq;
 
     fn find_profile(&self, name: &str) -> Result<Option<Self::ProfileHandle>>;
     fn create_profile(&mut self, name: &str) -> Result<Self::ProfileHandle>;
-    fn profile_of(&self, exe: &str) -> Result<Option<(Self::ProfileHandle, String)>>;
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Self::ProfileHandle>>>;
+    fn profile_name(&self, profile: Self::ProfileHandle) -> Result<String>;
+    fn heap(&self, profile: Self::ProfileHandle) -> Result<Option<u32>>;
+    fn dxcache_dir(&self, profile: Self::ProfileHandle) -> Result<Option<String>>;
+    fn profile_of(&self, exe: &str) -> Result<Option<(Self::ProfileHandle, String)>> {
+        self.application(exe)?
+            .map(|app| Ok((app.profile, self.profile_name(app.profile)?)))
+            .transpose()
+    }
     fn add_app(&mut self, profile: Self::ProfileHandle, exe: &str) -> Result<()>;
     fn set_heap(&mut self, profile: Self::ProfileHandle, bytes: u32) -> Result<()>;
     fn set_dxcache_dir(&mut self, profile: Self::ProfileHandle, dir: &str) -> Result<()>;
@@ -722,8 +697,20 @@ impl DrsBackend for Drs {
         Drs::create_profile(self, name)
     }
 
-    fn profile_of(&self, exe: &str) -> Result<Option<(Handle, String)>> {
-        Drs::profile_of(self, exe)
+    fn application(&self, exe: &str) -> Result<Option<MatchedApp<Handle>>> {
+        Drs::application(self, exe)
+    }
+
+    fn profile_name(&self, profile: Handle) -> Result<String> {
+        Drs::profile_name(self, profile)
+    }
+
+    fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        Drs::heap(self, profile)
+    }
+
+    fn dxcache_dir(&self, profile: Handle) -> Result<Option<String>> {
+        Drs::dxcache_dir(self, profile)
     }
 
     fn add_app(&mut self, profile: Handle, exe: &str) -> Result<()> {
@@ -818,6 +805,55 @@ fn describe_dxcache_cap(value: Option<u32>, is_global: bool) -> String {
     }
 }
 
+enum HeapReport {
+    Startup,
+    Status,
+}
+
+fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(Option<u32>, bool)> {
+    let (app, same_profile) = effective_application(exe, |key| drs.application(key))?;
+    // A basename status row may be used to verify --mb, but never for a different profile.
+    let label = match report {
+        HeapReport::Startup => "nvidia         effective application",
+        HeapReport::Status if same_profile => exe.rsplit('\\').next().unwrap_or(exe),
+        HeapReport::Status => exe,
+    };
+    let bytes = if let Some(app) = app {
+        let name = drs.profile_name(app.profile)?;
+        let bytes = drs.heap(app.profile)?;
+        let dxcache = drs
+            .dxcache_dir(app.profile)
+            .and_then(|dir| Ok((dir, drs.dxcache_cap(app.profile)?)));
+        let dxcache = match dxcache {
+            Ok((dir, cap)) => format!(
+                ", dxcache dir {}, dxcache cap {}",
+                describe_dxcache_dir(dir.as_deref()),
+                describe_dxcache_cap(cap, false),
+            ),
+            Err(error) if matches!(report, HeapReport::Startup) => {
+                eprintln!("{label}: could not read DXCache settings ({error:#})");
+                String::new()
+            }
+            Err(error) => return Err(error),
+        };
+        println!(
+            "{label}: profile \"{name}\", matched application \"{}\" (lookup \"{exe}\"), shader heap {}{dxcache}",
+            app.name,
+            describe(bytes),
+        );
+        bytes
+    } else {
+        println!(
+            "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
+        );
+        None
+    };
+    if !same_profile {
+        eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
+    }
+    Ok((bytes.map(heap_mib), same_profile))
+}
+
 pub fn status(extra: &[String]) -> Result<()> {
     let names = status_names(&own_path()?, extra)?;
     let drs = Drs::open()?;
@@ -825,7 +861,11 @@ pub fn status(extra: &[String]) -> Result<()> {
     if let Err(error) = &global {
         println!("global NVIDIA shader disk cache: could not be read ({error})");
     }
-    let applications = report_each(&names, |exe| drs.report_heap(exe, None).map(drop), |row| println!("{row}"));
+    let applications = report_each(
+        &names,
+        |exe| report_heap(&drs, exe, HeapReport::Status).map(drop),
+        |row| println!("{row}"),
+    );
     global.and(applications)
 }
 
@@ -873,7 +913,11 @@ fn report_each(
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
 pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     let drs = Drs::open().ok()?;
-    match exe.and_then(|key| drs.report_heap(&key, Some("nvidia         effective application"))) {
+    startup_heap_with(&drs, exe)
+}
+
+fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<(Option<u32>, bool)> {
+    match exe.and_then(|key| report_heap(drs, &key, HeapReport::Startup)) {
         Ok(read) => Some(read),
         Err(error) => {
             eprintln!("nvidia         effective shader heap unknown: {error}");
@@ -915,8 +959,8 @@ fn validate_install_options(opts: &InstallOptions) -> Result<()> {
 /// NvAPI DRS stages all profile, application, and setting mutations in memory
 /// until [`DrsBackend::save`] (`NvAPI_DRS_SaveSettings`) succeeds; any `Err`
 /// from pre-flight checks, `create_profile`, `set_*`, or `add_app` aborts
-/// before `save()` so `Drop for Drs` discards the unsaved session and leaves
-/// persisted driver settings untouched.
+/// before `save()`. `Drop for Drs` discards the unsaved session after an error
+/// from staging or saving. Advisory queries after a successful save are best effort.
 fn install_with<B: DrsBackend>(
     drs: &mut B,
     opts: &InstallOptions,
@@ -984,18 +1028,21 @@ fn install_with<B: DrsBackend>(
         parts.join(", ")
     );
     if opts.dxcache_dir.is_some() && opts.dxcache_mb.is_none() {
-        let profile_cap = drs.dxcache_cap(ours)?;
-        let effective_cap = match profile_cap {
-            Some(v) => Some(v),
-            None => drs.global_dxcache_cap()?,
-        };
-        if let Some(mb) = effective_cap
-            && mb != SHADER_DISK_CACHE_UNLIMITED
-            && mb < 10240
-        {
-            println!(
+        let effective_cap = drs
+            .dxcache_cap(ours)
+            .context("LARP profile cap")
+            .and_then(|cap| match cap {
+                Some(_) => Ok(cap),
+                None => drs.global_dxcache_cap().context("global cap"),
+            });
+        match effective_cap {
+            Ok(Some(mb)) if mb < 10240 => println!(
                 "tip: effective DXCache cap is {mb} MiB (< 10240 MiB); consider adding `--dxcache-mb 16384` or `--dxcache-mb unlimited` to prevent eviction"
-            );
+            ),
+            Err(error) => eprintln!(
+                "warning: could not read the effective DXCache cap after saving NVIDIA profile settings ({error:#})"
+            ),
+            _ => {}
         }
     }
     Ok(())
@@ -1081,7 +1128,7 @@ mod tests {
     #[test]
     fn the_effective_match_is_not_replaced_by_the_install_targets_match() {
         let path = r"C:\Games\larp.exe";
-        let app = |id, name: &str| MatchedApp { profile: std::ptr::without_provenance_mut(id), name: name.to_owned() };
+        let app = |id, name: &str| MatchedApp { profile: id, name: name.to_owned() };
         for (actual, bare, same) in [(1, 2, false), (2, 1, false), (1, 1, true), (0, 1, false), (1, 0, false), (0, 0, true)] {
             let (found, can_install) = effective_application(path, |key| {
                 let id = if key == path { actual } else { assert_eq!(key, "larp.exe"); bare };
@@ -1095,7 +1142,7 @@ mod tests {
         }).unwrap();
         assert_eq!(found.unwrap().name, path);
         assert!(!can_install);
-        assert!(effective_application(path, |_| bail!("effective lookup failed")).is_err());
+        assert!(effective_application::<usize>(path, |_| bail!("effective lookup failed")).is_err());
     }
 
     #[test]
@@ -1207,6 +1254,14 @@ mod tests {
     enum FailWrite {
         SetDxcacheDirOn(&'static str),
         SetDxcacheCapOn(&'static str),
+        Save,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum FailRead {
+        Directory,
+        ProfileCap,
+        GlobalCap,
     }
 
     struct FakeDrs {
@@ -1217,6 +1272,7 @@ mod tests {
         save_calls: usize,
         mutations: usize,
         fail_on: Option<FailWrite>,
+        fail_read: Option<FailRead>,
     }
 
     impl FakeDrs {
@@ -1230,6 +1286,7 @@ mod tests {
                 save_calls: 0,
                 mutations: 0,
                 fail_on: None,
+                fail_read: None,
             }
         }
 
@@ -1259,14 +1316,26 @@ mod tests {
             Ok(idx)
         }
 
-        fn profile_of(&self, exe: &str) -> Result<Option<(usize, String)>> {
-            Ok(self
-                .staged
-                .profiles
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.apps.iter().any(|a| a.eq_ignore_ascii_case(exe)))
-                .map(|(idx, p)| (idx, p.name.clone())))
+        fn application(&self, exe: &str) -> Result<Option<MatchedApp<usize>>> {
+            Ok(self.staged.profiles.iter().enumerate().find_map(|(profile, p)| {
+                let name = p.apps.iter().find(|app| app.eq_ignore_ascii_case(exe))?;
+                Some(MatchedApp { profile, name: name.clone() })
+            }))
+        }
+
+        fn profile_name(&self, profile: usize) -> Result<String> {
+            Ok(self.staged.profiles[profile].name.clone())
+        }
+
+        fn heap(&self, profile: usize) -> Result<Option<u32>> {
+            Ok(self.staged.profiles[profile].heap_bytes)
+        }
+
+        fn dxcache_dir(&self, profile: usize) -> Result<Option<String>> {
+            if self.fail_read == Some(FailRead::Directory) {
+                bail!("injected DXCache directory read failure");
+            }
+            Ok(self.staged.profiles[profile].dxcache_dir.clone())
         }
 
         fn add_app(&mut self, profile: usize, exe: &str) -> Result<()> {
@@ -1304,18 +1373,56 @@ mod tests {
         }
 
         fn dxcache_cap(&self, profile: usize) -> Result<Option<u32>> {
+            if self.fail_read == Some(FailRead::ProfileCap) {
+                bail!("injected DXCache profile cap read failure");
+            }
             Ok(self.staged.profiles[profile].dxcache_cap)
         }
 
         fn global_dxcache_cap(&self) -> Result<Option<u32>> {
+            if self.fail_read == Some(FailRead::GlobalCap) {
+                bail!("injected DXCache global cap read failure");
+            }
             Ok(self.global_cap)
         }
 
         fn save(&mut self) -> Result<()> {
+            self.save_calls += 1;
+            if self.fail_on == Some(FailWrite::Save) {
+                bail!("injected save failure");
+            }
             self.persisted = self.staged.clone();
             self.saved = true;
-            self.save_calls += 1;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn startup_heap_keeps_the_effective_match_when_dxcache_is_unreadable() {
+        let path = r"C:\Games\larp.exe";
+        let mut drs = FakeDrs::new(vec![
+            FakeProfile {
+                name: "Path Profile".to_owned(),
+                apps: names(&[path]),
+                heap_bytes: Some(1_835_009), // 1.75 MiB, rounded to 2 for the advisor.
+                ..FakeProfile::default()
+            },
+            FakeProfile {
+                name: PROFILE.to_owned(),
+                apps: names(&["larp.exe"]),
+                heap_bytes: Some(bytes_of(1024)),
+                ..FakeProfile::default()
+            },
+        ]);
+
+        for fail_read in [FailRead::Directory, FailRead::ProfileCap] {
+            drs.fail_read = Some(fail_read);
+            assert!(report_heap(&drs, path, HeapReport::Status).is_err(), "{fail_read:?}");
+            assert_eq!(
+                startup_heap_with(&drs, Ok(path.to_owned())),
+                Some((Some(2), false)),
+                "{fail_read:?}"
+            );
         }
     }
 
@@ -1452,6 +1559,49 @@ mod tests {
                 Some(bytes_of(2048))
             );
         }
+    }
+
+    #[test]
+    fn install_succeeds_when_a_post_save_cap_read_fails() {
+        let opts = InstallOptions {
+            dxcache_mb: None,
+            ..full_opts(false)
+        };
+        let exes = names(&["larp.exe"]);
+        for fail_read in [FailRead::ProfileCap, FailRead::GlobalCap] {
+            let mut drs = FakeDrs::new(Vec::new());
+            drs.fail_read = Some(fail_read);
+            let result = install_with(&mut drs, &opts, &exes);
+            assert_eq!(drs.save_calls, 1, "{fail_read:?}");
+            let ours = drs.persisted_profile(PROFILE).expect("profile saved");
+            assert_eq!(ours.apps, exes);
+            assert_eq!(ours.dxcache_dir.as_deref(), opts.dxcache_dir.as_deref());
+            assert!(result.is_ok(), "{fail_read:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn install_does_not_persist_opted_in_foreign_changes_when_save_fails() {
+        let foreign = FakeProfile {
+            name: "Shared Engine Profile".to_owned(),
+            apps: names(&["larp.exe", "other.exe"]),
+            heap_bytes: Some(bytes_of(1024)),
+            dxcache_dir: Some(r"C:\shared-cache".to_owned()),
+            dxcache_cap: Some(4096),
+        };
+        let mut drs = FakeDrs::new(vec![foreign.clone()]);
+        drs.fail_on = Some(FailWrite::Save);
+
+        let error = install_with(&mut drs, &full_opts(true), &names(&["larp.exe", "extra.exe"]))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected save failure");
+        assert_eq!(drs.save_calls, 1);
+        assert!(drs.persisted_profile(PROFILE).is_none());
+        assert_eq!(drs.persisted_profile(&foreign.name), Some(&foreign));
+        assert_eq!(
+            drs.staged_profile(&foreign.name).and_then(|p| p.dxcache_cap),
+            Some(SHADER_DISK_CACHE_UNLIMITED)
+        );
     }
 
     #[test]
