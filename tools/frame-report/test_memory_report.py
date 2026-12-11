@@ -99,6 +99,30 @@ class MemoryReportTests(unittest.TestCase):
             self.assertEqual(json_data["peak_private_commit_mb"], 8192)
             self.assertEqual(len(json_data["series"]), 1)
 
+    def test_cli_reads_logs_with_supported_byte_order_marks(self):
+        text = memory_line("2026-01-01T00:00:00Z", 8192, 4096, 1024, 6144) + "\n"
+        logs = {
+            "utf-8": text.encode("utf-8"),
+            "utf-8 with a mark": b"\xef\xbb\xbf" + text.encode("utf-8"),
+            "utf-16 le": b"\xff\xfe" + text.encode("utf-16-le"),
+            "utf-16 be": b"\xfe\xff" + text.encode("utf-16-be"),
+        }
+        for name, data in logs.items():
+            with self.subTest(log=name), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                log = root / "run.log"
+                output = root / "memory"
+                log.write_bytes(data)
+                result = subprocess.run(
+                    [sys.executable, memory_report.__file__, log,
+                     "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                json_data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+                self.assertEqual(json_data["peak_private_commit_mb"], 8192)
+                self.assertEqual(json_data["samples"], 1)
+
     def test_cli_does_not_create_outputs_for_empty_interval(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import json
 
-from frame_report import timestamp
+from frame_report import log_encoding, timestamp
 
 FIELDS = (
     "private_commit_mb",
@@ -113,7 +113,7 @@ def main(argv=None):
         start, end = timestamp(args.start), timestamp(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
-        with args.log.open(encoding="utf-8", errors="replace") as src:
+        with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
             samples = list(memory_samples(src, start, end))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
