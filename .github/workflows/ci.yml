@@ -165,6 +165,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -177,11 +179,25 @@ jobs:
 
       - name: Run PR group tests
         if: hashFiles('tools/pr-groups/test_*.py') != ''
-        run: python -m unittest discover -s tools/pr-groups -p 'test_*.py' -v
+        working-directory: tools/pr-groups
+        run: |
+          modules=$(find . -maxdepth 1 -type f -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | sort)
+          if [ -z "$modules" ]; then
+            echo "No PR-group test modules found despite the file check." >&2
+            exit 1
+          fi
+          python -m unittest -v $modules
 
       - name: Run frame comparator tests
         if: hashFiles('tools/frame-compare/test_*.py') != ''
-        run: python -m unittest discover -s tools/frame-compare -p 'test_*.py' -v
+        working-directory: tools/frame-compare
+        run: |
+          modules=$(find . -maxdepth 1 -type f -name 'test_*.py' -printf '%f\n' | sed 's/\.py$//' | sort)
+          if [ -z "$modules" ]; then
+            echo "No frame-comparator test modules found despite the file check." >&2
+            exit 1
+          fi
+          python -m unittest -v $modules
 
   windows-build-test:
     name: Windows Build & Tests
