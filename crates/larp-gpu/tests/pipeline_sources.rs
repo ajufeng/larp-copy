@@ -570,6 +570,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_view_title_limit", "view_title_limit"),
         ("set_host_max_wave", "host_uses_wave32"),
         ("set_host_nvidia", "host_nvidia"),
+        ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);
