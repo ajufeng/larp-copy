@@ -90,9 +90,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE,
-};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -179,48 +176,90 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+///
+/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
+/// what it must show in that. It retries the refused loads without end
+/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
+/// which burns the CPU and leaves roads, faces and lights unloaded, and
+/// the run then ends at `larp-image+0x2279daa`. The same card at 2200 and
+/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
+/// past its budget by some hundreds of MB, which the system places in the
+/// PC's memory. [`lower_budget`] still only ever lowers.
+fn auto_stream_budget(asked: u64, process_budget: Option<u64>, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    // `None` means the WDDM query was unavailable, so discrete adapters may
+    // fall back to their physical capacity. `Some(0)` is a real exhausted
+    // process budget and must not be mistaken for a failed query.
+    let process_budget = process_budget.unwrap_or(physical);
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    if third == 0 {
+        return 0;
+    }
+    third.max(AUTO_FLOOR)
 }
 
-/// Resolve the automatic budget against the memory model of the adapter.
-///
-/// On UMA, the DXGI local-segment budget is backed by system RAM. The
-/// adapter's DedicatedVideoMemory is only its small preallocated reservation
-/// (often 128 MiB), not the memory the GPU can actually use. Use the WDDM
-/// process budget as the physical limit in that case.
+/// Applies the automatic policy without treating an unknown adapter as discrete.
 fn auto_stream_budget_for_adapter(
     asked: u64,
-    process_budget: u64,
-    physical: u64,
-    uma: bool,
+    process_budget: Option<u64>,
+    system: Option<u64>,
+    dedicated: u64,
+    uma: Option<bool>,
 ) -> u64 {
-    let physical = if uma { process_budget } else { physical };
-    auto_stream_budget(asked, process_budget, physical)
+    if asked != 0 {
+        return asked;
+    }
+
+    match uma {
+        Some(true) => {
+            // UMA's dedicated-memory descriptor is only a reservation. The
+            // system local-segment budget gates the adapter size, while the
+            // process budget determines the one-third share.
+            let (Some(system), Some(process_budget)) = (system, process_budget) else {
+                return 0;
+            };
+            auto_stream_budget(0, Some(process_budget), system)
+        }
+        Some(false) => auto_stream_budget(0, process_budget, dedicated),
+        None => 0,
+    }
 }
 
 /// Whether D3D12 reports the host adapter as unified-memory architecture.
-fn adapter_is_uma(host: &crate::host::Host) -> bool {
-    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+/// A failed query is unknown, not evidence that the adapter is discrete.
+fn adapter_is_uma(host: &crate::host::Host) -> Option<bool> {
+    let mut architecture =
+        windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: CheckFeatureSupport fills the correctly sized architecture
     // structure for node zero on this live device.
-    unsafe {
+    let result = unsafe {
         host.device.CheckFeatureSupport(
-            D3D12_FEATURE_ARCHITECTURE,
-            (&mut architecture as *mut D3D12_FEATURE_DATA_ARCHITECTURE).cast(),
-            std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
+            windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_ARCHITECTURE,
+            (&mut architecture as *mut windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE)
+                .cast(),
+            std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE>()
+                as u32,
         )
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            ?error,
+            "streamed memory: couldn't query adapter architecture; keeping the title's pool budget"
+        );
+        return None;
     }
-    .is_ok()
-        && architecture.UMA.0 != 0
+    Some(architecture.UMA.0 != 0)
 }
+
+/// The least pool budget [`auto_stream_budget`] lowers the title's to
+/// (a multiple of 64 KiB).
+const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -240,9 +279,12 @@ fn budget_from(from: u8) -> &'static str {
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// ratio. Without an explicit ask, discrete adapters use a third of the
+/// smaller of dedicated capacity and the process budget (falling back to
+/// dedicated capacity only when WDDM telemetry is unavailable). UMA adapters
+/// use the WDDM local-segment capacity for the 10 GiB gate and the process
+/// budget for the share. Unknown architecture or missing UMA telemetry keeps
+/// the title's budget unchanged ([`auto_stream_budget_for_adapter`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -263,26 +305,42 @@ fn budget_from(from: u8) -> &'static str {
 /// the title's leaves the title's.
 fn lower_budget() {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
-    let host = crate::host::host();
-    let physical = host.map_or(0, |h| h.adapter_memory());
-    let uma = host.is_some_and(adapter_is_uma);
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let from = if requested != 0 {
-        BUDGET_ASKED
+    let (asked, from, source) = if requested != 0 {
+        (requested, BUDGET_ASKED, "--stream-budget")
     } else {
-        BUDGET_AUTO
+        let Some(host) = crate::host::host() else {
+            tracing::warn!("streamed memory: host unavailable; keeping the title's pool budget");
+            return;
+        };
+        let Some(uma) = adapter_is_uma(host) else {
+            return;
+        };
+        let memory = crate::cardmem::streaming_budget();
+        let dedicated = host.adapter_memory();
+        let asked = auto_stream_budget_for_adapter(
+            0,
+            memory.budget,
+            memory.system,
+            dedicated,
+            Some(uma),
+        );
+        if asked == 0 {
+            tracing::info!(
+                uma,
+                local_system_mb = memory.system.map(|bytes| bytes >> 20),
+                local_process_budget_mb = memory.budget.map(|bytes| bytes >> 20),
+                dedicated_mb = dedicated >> 20,
+                "streamed memory: no automatic pool budget selected; keeping the title's pool budget"
+            );
+            return;
+        }
+        let source = if uma {
+            "auto for this UMA adapter's WDDM local-memory budget"
+        } else {
+            "auto for this card's memory"
+        };
+        (asked, BUDGET_AUTO, source)
     };
-    let source = if requested != 0 {
-        "--stream-budget"
-    } else if uma {
-        "auto for this UMA adapter's WDDM local-memory budget"
-    } else {
-        "auto for this card's memory"
-    };
-    let asked = auto_stream_budget_for_adapter(requested, process, physical, uma);
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -312,9 +370,6 @@ fn lower_budget() {
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        uma = uma,
-        dedicated_mb = physical >> 20,
-        process_budget_mb = process >> 20,
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
@@ -1111,7 +1166,23 @@ fn add(i: usize, n: u64) {
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    REFUSED_TOTAL.fetch_add(1, Relaxed);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+}
+
+/// Hand-outs refused since the start, for any reason: never reset, so a
+/// reader takes differences (`crate::cardmem`'s streaming pressure).
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// The streamed pool as the streaming pressure reads it: hand-outs refused
+/// since the start, and the title's pool use and budget in bytes. `None`
+/// before the arena is open (the title's counters are not known yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The shortest time between two INFO lines of refused hand-outs.
@@ -1210,6 +1281,38 @@ fn refusals_line(
     )
 }
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1226,6 +1329,130 @@ fn title_use() -> (u64, u64) {
             (t.budget as *const u64).read_volatile(),
         )
     }
+}
+
+/// The shortest time between two INFO lines of content given up.
+/// The shortest time between two lines of content given up once the session's
+/// first has gone out at INFO.
+const GIVEN_UP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Content given up since the last line about it, so a pool losing pages shows
+/// in the log of every build (the frame line below is DEBUG only, and its own
+/// window counters are compiled out of a release build) without a line each
+/// second.
+///
+/// The first line of a session is INFO and the rest DEBUG, because giving
+/// pages back is **routine**: [`crate::streamed::placed`] discards the
+/// texture pages of every chunk it places, so a healthy pool feeding a moving
+/// camera does this constantly. Said at INFO every minute it would bury the
+/// file it is meant to help read, and it would stop meaning "something went
+/// missing". One INFO line states the fact once; the rate is what the log is
+/// for, and `LARP_LOG` can turn the rest on.
+struct GivenUp {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    /// [`crate::mips::given_up_bytes`] as of the last report.
+    seen: u64,
+    /// Bytes given up since the last line: added to at each report, said
+    /// (and reset) when the line goes out.
+    pending: u64,
+}
+
+impl GivenUp {
+    const fn new() -> Self {
+        Self { said: None, seen: 0, pending: 0 }
+    }
+
+    /// Adds one report's total and returns the bytes to say now with the
+    /// time since the last line (`None` for the first) and whether this is
+    /// the session's first line, at most once a [`GIVEN_UP_EVERY`]; the bytes
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        total: u64,
+    ) -> Option<(u64, Option<std::time::Duration>, bool)> {
+        // Saturating: the total counts from the start, so this cannot go
+        // back, but a garbage figure must not panic a debug build.
+        self.pending = self.pending.saturating_add(total.saturating_sub(self.seen));
+        // Monotonic even if two reports arrive out of order: a caller samples
+        // the total before taking the lock, so an older sample can reach
+        // `note` after a newer one. Setting `seen` backwards would make the
+        // next report count the same bytes again (a double count in a line
+        // meant to be conservative). The total only ever rises, so the larger
+        // sample is always the newer one.
+        self.seen = self.seen.max(total);
+        if self.pending == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        let first = self.said.is_none();
+        if since.is_some_and(|d| d < GIVEN_UP_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((std::mem::take(&mut self.pending), since, first))
+    }
+}
+
+static GIVEN_UP: Mutex<GivenUp> = Mutex::new(GivenUp::new());
+
+/// Takes this report's [`crate::mips::given_up_bytes`] and returns the bytes
+/// given up to say now, or `None` if no line is due.
+///
+/// The lock is taken on every report, with no atomics in front of it. A
+/// fast path that skipped the lock when "nothing moved and nothing is held"
+/// cannot be made correct with two relaxed counters: a report can read
+/// `held = false` before another thread's report sets `held = true` and
+/// advances `seen`, then read that new `seen`, and skip the lock while bytes
+/// are held for a line. If the total never rose again those bytes would
+/// never be said. One counter would have to carry both facts, i.e. be the
+/// same lock under another name.
+///
+/// What the unlock costs is nothing worth the care: [`line`] runs off the
+/// meter's frame, so this is a few times a second on the presenter's own
+/// thread, and `note` returns before doing any work when there is nothing to
+/// say.
+///
+/// The window figure has to be a difference taken here. `mips` counts the
+/// total since the start in every build ([`crate::mips::given_up_bytes`]),
+/// but the per-window counters for the same quantity beside it
+/// (`DISCARDED_BYTES`, `RESET_BYTES`) are compiled out of a release build
+/// (`crate::mips::add`), and the one line that prints them is DEBUG.
+fn given_up_since(
+    now: std::time::Instant,
+) -> Option<(u64, Option<std::time::Duration>, bool)> {
+    let total = crate::mips::given_up_bytes();
+    let mut g = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    // `note` keeps `seen` monotonic itself, so a sample taken before another
+    // caller's is harmless: it adds nothing and says nothing.
+    g.note(now, total)
+}
+
+/// The line of `bytes` of loaded textures' pages given up `since` the last
+/// line (`None`: since the process started).
+///
+/// It does not say whether anything was also refused for the budget: that
+/// has a line of its own (#631), and guessing here could contradict it.
+/// What it does say is where the bytes went, because that is the part a
+/// reader of the log would otherwise have to infer from silence.
+///
+/// The first line counts from process start, not from the layer's start:
+/// [`crate::mips::given_up_bytes`] is a plain atomic that begins at zero, and
+/// nothing seeds it, so the only interval the first figure can honestly be is
+/// the whole process's.
+fn given_up_line(bytes: u64, since: Option<std::time::Duration>) -> String {
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let since = since.map_or_else(
+        || "since the process started".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: {:.1} MB of loaded textures' pages given up to the system {since}; those bytes are still \
+         committed and their textures are on the card, so a texture read again from there is fetched from storage \
+         rather than found in the PC's memory",
+        mb(bytes)
+    )
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
@@ -1253,8 +1480,26 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
+    }
+    // Content the pool gave back to the system while refusing nothing: the
+    // case the refusal line above (#631) cannot cover, and the common one once
+    // the pool rests at its budget rather than above it. Above the DEBUG return
+    // below, so it can be said in every build - at INFO once a session, since
+    // `crate::streamed::placed` gives pages up routinely and a repeating INFO
+    // line would both bury the log and stop meaning anything; every later
+    // line is DEBUG.
+    if let Some((bytes, since, first)) = given_up_since(std::time::Instant::now()) {
+        if first {
+            tracing::info!("{}", given_up_line(bytes, since));
+        } else {
+            tracing::debug!("{}", given_up_line(bytes, since));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1316,65 +1561,106 @@ mod tests {
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+
+        // An explicit stream-budget always stands, even when telemetry is absent.
+        assert_eq!(auto_stream_budget(2000 * MIB, None, 0), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, Some(8 << 30), 16 << 30), 2000 * MIB);
+
+        // A missing WDDM process query falls back to physical capacity on a
+        // discrete adapter; a valid zero budget remains conservative.
+        assert_eq!(auto_stream_budget(0, None, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(0), 8 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+
+        // A third under the floor is raised to it: a 6 GB card's process
+        // budget (5226 MB) would give 1742 MB, which the title cannot fit in.
+        assert_eq!(auto_stream_budget(0, Some(6 << 30), 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, Some(5226 * MIB), 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(1500 * MIB, Some(5226 * MIB), 6 << 30), 1500 * MIB);
+        assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+
+        // Larger adapters and unknown capacity are not automatically lowered.
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(4 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(10 << 30), 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(16 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, None, 0), 0);
     }
 
     #[test]
-    fn auto_stream_budget_uses_wddm_local_budget_for_uma() {
-        const MIB: u64 = 1 << 20;
-        let process = 6 << 30;
-        let dedicated = 128 * MIB;
+    fn uma_budget_uses_system_capacity_for_gate_and_process_budget_for_share() {
+        const GIB: u64 = 1 << 30;
 
-        // Before UMA handling, a 128 MiB preallocated reservation throttles
-        // a 6 GiB WDDM budget to about 42 MiB.
-        let before = auto_stream_budget(0, process, dedicated);
-        assert_eq!(before, (dedicated / 3) & !0xFFFF);
-
-        // UMA's local segment is system-backed, so use its live WDDM budget
-        // as the physical limit. Keep the budget policy centralized in the
-        // existing helper, including any later floors or caps.
-        let after = auto_stream_budget_for_adapter(0, process, dedicated, true);
-        assert_eq!(after, 2 << 30);
-        assert!(after > before);
-
-        // If WDDM cannot report a local-segment budget on UMA, do not mistake
-        // the tiny dedicated reservation for the adapter's usable capacity.
-        assert_eq!(auto_stream_budget_for_adapter(0, 0, dedicated, true), 0);
-
-        // Large UMA budgets keep the existing 10 GiB classification gate.
+        // A 12 GiB UMA system is not a small adapter even if its process
+        // budget is only 6 GiB; the 128 MiB dedicated reservation is ignored.
         assert_eq!(
-            auto_stream_budget_for_adapter(0, 12 << 30, dedicated, true),
+            auto_stream_budget_for_adapter(
+                0,
+                Some(6 * GIB),
+                Some(12 * GIB),
+                128 << 20,
+                Some(true),
+            ),
             0
         );
-
-        // Discrete adapters and explicit launch overrides keep their old
-        // behavior.
+        // Below the 10 GiB system gate, the process budget supplies the share.
         assert_eq!(
-            auto_stream_budget_for_adapter(0, process, dedicated, false),
-            before
+            auto_stream_budget_for_adapter(
+                0,
+                Some(9 * GIB),
+                Some(9 * GIB),
+                128 << 20,
+                Some(true),
+            ),
+            3 * GIB
         );
         assert_eq!(
-            auto_stream_budget_for_adapter(1 << 30, process, dedicated, true),
-            1 << 30
+            auto_stream_budget_for_adapter(
+                0,
+                Some(6 * GIB),
+                Some(9 * GIB),
+                128 << 20,
+                Some(true),
+            ),
+            AUTO_FLOOR
         );
     }
 
+    #[test]
+    fn unknown_uma_or_missing_uma_local_budget_keeps_title_default() {
+        const GIB: u64 = 1 << 30;
+
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(6 * GIB), Some(8 * GIB), 8 * GIB, None),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(6 * GIB), None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, None, None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(0), Some(8 * GIB), 8 * GIB, Some(true)),
+            0
+        );
+        // A card cap remains usable on a discrete adapter when local telemetry
+        // is missing, but it is not enough to classify an UMA adapter.
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(4 * GIB), None, 8 * GIB, Some(false)),
+            AUTO_FLOOR
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(4 * GIB), None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(1 * GIB, None, None, 0, None),
+            1 * GIB
+        );
+    }
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
     }
@@ -1484,6 +1770,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    #[test]
     fn the_lock_is_taken_only_with_refusals_new_or_held() {
         assert!(!must_note(Refused::default(), false));
         assert!(must_note(Refused::default(), true));
@@ -1510,6 +1822,116 @@ mod tests {
         assert_eq!(
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
+        );
+    }
+
+    #[test]
+    fn content_given_up_while_nothing_is_refused_says_a_line_at_most_once_a_minute() {
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up since the start: no line, however many reports.
+        assert_eq!(g.note(t0, 0), None);
+        assert_eq!(g.note(t0 + Duration::from_secs(3), 0), None);
+        // The first bytes given up say a line at once, the whole window, and
+        // are marked as the session's first so the caller can say it at INFO.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(10), 8 * MIB),
+            Some((8 * MIB, None, true))
+        );
+        // Then the throttle holds, but the bytes are kept, not dropped.
+        assert_eq!(g.note(t0 + Duration::from_secs(30), 12 * MIB), None);
+        // A report one millisecond early is still too early.
+        assert_eq!(
+            g.note(
+                t0 + GIVEN_UP_EVERY + Duration::from_secs(10) - Duration::from_millis(1),
+                20 * MIB
+            ),
+            None
+        );
+        // At the minute the window's bytes go out together. (The gap is
+        // from when the last line was said, at t0 + 10 s.) This one is not
+        // the session's first, so it is for DEBUG.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY + Duration::from_secs(10), 20 * MIB),
+            Some((12 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // A report where the total did not move says nothing, even once the
+        // throttle has expired.
+        assert_eq!(g.note(t0 + Duration::from_secs(150), 20 * MIB), None);
+        // The next window counts from where the last line left the total,
+        // and says how long it has been since that line.
+        assert_eq!(
+            g.note(t0 + Duration::from_secs(200), 28 * MIB),
+            Some((8 * MIB, Some(Duration::from_secs(130)), false))
+        );
+    }
+
+    #[test]
+    fn a_line_about_given_up_content_says_the_window_and_its_limit() {
+        let first = given_up_line(3 << 20, None);
+        assert!(first.contains("3.0 MB"), "{first}");
+        // The counter is process-wide and starts at zero, so the first line
+        // must not claim to cover only the layer's own lifetime.
+        assert!(first.contains("since the process started"), "{first}");
+        assert!(!first.contains("since the layer started"), "{first}");
+        // It must not claim anything about refusals: that is #631's line.
+        assert!(!first.contains("nothing refused"), "{first}");
+        assert!(first.contains("committed"), "{first}");
+        let later = given_up_line((3 << 20) + (1 << 19), Some(GIVEN_UP_EVERY));
+        assert!(later.contains("3.5 MB"), "{later}");
+        assert!(later.contains("in the last 60 s"), "{later}");
+    }
+
+    #[test]
+    fn a_report_whose_total_has_not_moved_still_says_the_bytes_it_holds() {
+        // The bug this guards, in both the shapes it had: a report that
+        // only asked whether the total moved would skip the lock, and bytes
+        // held back by the throttle would wait for the next page given up -
+        // which on a pool that has gone quiet may never come. Reading the
+        // "held" flag beside the total as two relaxed atomics let a report
+        // read a stale "not held" against a fresh total and skip the lock
+        // with bytes held, so the lock is now taken on every report.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        // Nothing given up yet: the lock changes nothing.
+        assert_eq!(g.note(t0, 0), None);
+        // The first bytes go out at once, so the window opens.
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // More bytes inside the throttle are held, not said.
+        assert_eq!(g.note(t0 + Duration::from_secs(5), 20 * MIB), None);
+        // The total then does not move at all. A report whose fast path
+        // asked "did it move, and is anything held?" could answer "no" with
+        // a stale flag and never take the lock again; taking it, the held
+        // bytes go out as soon as the throttle allows, with no further page
+        // given up needed.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 20 * MIB),
+            Some((10 * MIB, Some(GIVEN_UP_EVERY), false))
+        );
+        // And with them said, further reports with nothing new are quiet.
+        assert_eq!(g.note(t0 + Duration::from_secs(200), 20 * MIB), None);
+    }
+
+    #[test]
+    fn an_older_report_arriving_late_does_not_count_its_bytes_twice() {
+        // The total is sampled before the lock, so with more than one caller
+        // an older sample can reach `note` after a newer one. `seen` must then
+        // stay at the larger figure, or the next report sees a fall, adds the
+        // difference again, and the line overstates what was given up.
+        const MIB: u64 = 1 << 20;
+        let t0 = Instant::now();
+        let mut g = GivenUp::new();
+        assert_eq!(g.note(t0, 10 * MIB), Some((10 * MIB, None, true)));
+        // A stale sample of 8 MiB arrives after the 10 MiB one. Nothing new was
+        // given up, so it must neither say a line nor move `seen` back.
+        assert_eq!(g.note(t0 + Duration::from_secs(1), 8 * MIB), None);
+        assert_eq!(g.seen, 10 * MIB);
+        // The next genuine rise counts only the bytes beyond 10 MiB.
+        assert_eq!(
+            g.note(t0 + GIVEN_UP_EVERY, 12 * MIB),
+            Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
         );
     }
 }
