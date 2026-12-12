@@ -33,6 +33,8 @@
 //! read holds the pieces lock from checking the recorded identity through
 //! copying the vertices. A released or reissued piece leaves the rectangles
 //! zeroed and counted, even if its old system copy is still readable.
+//! This deliberately suppresses stale geometry where the console could
+//! read the next owner's bytes after reuse.
 //! A read-back's rows (`crate::host` `read_backs`) are written to the
 //! address of the title's buffer object, which for a streamed buffer is
 //! its piece's and no memory at all (`crate::pieces`).
