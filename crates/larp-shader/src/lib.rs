@@ -92,6 +92,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/dot.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -153,6 +154,41 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// [`emit::rules_for`].
 pub fn rect_source() -> &'static str {
     RECT_SOURCE
+}
+
+/// Sources that can alter a warm pipeline: all translator sources and rule
+/// data, plus the synthetic geometry shader used by pipeline creation.
+pub fn manifest_sources() -> &'static [&'static str] {
+    static SOURCES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        let data = [
+            include_str!("emit/by_hash/alike.rs"),
+            include_str!("emit/by_hash/batched_lane_reads.rs"),
+            include_str!("emit/by_hash/bounded_scalar_reads.rs"),
+            include_str!("emit/by_hash/chosen_samplers.rs"),
+            include_str!("emit/by_hash/code.rs"),
+            include_str!("emit/by_hash/counted_views.rs"),
+            include_str!("emit/by_hash/defrag_scan.rs"),
+            include_str!("emit/by_hash/exchanged_adds.rs"),
+            include_str!("emit/by_hash/fog_tile_bounds.rs"),
+            include_str!("emit/by_hash/half_wave_lds.rs"),
+            include_str!("emit/by_hash/idle_lds_reads.rs"),
+            include_str!("emit/by_hash/ordered_views.rs"),
+            include_str!("emit/by_hash/own_barriers.rs"),
+            include_str!("emit/by_hash/rounded_point_samples.rs"),
+            include_str!("emit/by_hash/rules.rs"),
+            include_str!("emit/by_hash/stripped_gone.rs"),
+            include_str!("emit/by_hash/whole.rs"),
+            include_str!("emit/sites/table.rs"),
+        ];
+        sources()
+            .iter()
+            .chain(scoped_sources())
+            .copied()
+            .chain([RECT_SOURCE])
+            .chain(data)
+            .collect()
+    });
+    &SOURCES
 }
 
 /// The switches the translation of a shader reads (`LARP_...`): part of

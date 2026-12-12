@@ -210,9 +210,11 @@ If you hit this breakpoint with another signature, attach the archive from `bin\
   4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
-- **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).
-- **To see what stalled:** `set LARP_STACKS_AT_KILL=1` prints every thread's stack at the kill. **To ride out a stall:** `set LARP_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).
-- **Fix:** Simply relaunch — already-compiled pipeline blobs in `Larp\cache` are kept, so the next start picks up right where it left off.
+The title's watchdog ends the run after about 30 seconds without progress. The crash address identifies where the watchdog fired. To find the blocked operation, check the thread stacks and the preceding lines in `play.log`.
+
+- For an earlier snapshot, set `LARP_STALL_S=5` before launch. Look for `no frame begun` in the log. On `main` since #5891 the watcher requests stacks after 5 seconds without a new frame. In v1.3.1 it waits for the second report at 15 seconds. The watcher dumps stacks only once per run, so an earlier stall may already have used the snapshot.
+- To capture stacks when the watchdog fires, set `LARP_STACKS_AT_KILL=1`. Record the full stack, including whether `+0x23cf683` appears above `+0x2215c35`. Check the render thread's waits as well as the main thread's.
+- If the log shows pipeline compilation, relaunching can reuse completed blobs in `Larp\cache`. Setting `LARP_TITLE_WATCHDOG=0` lets a long stall continue, but a permanent hang will then need to be ended manually.
 
 ---
 
@@ -318,6 +320,8 @@ launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<pa
 - `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
 
 No computer name, account name or serial number is written.
+
+`zip-logs` leaves out the memory dumps (`crash-*.dmp`, next to `crashes.log` in `Larp\data\<title>\`). A dump can hold account names, paths and tokens from the game's memory, so **don't attach one to a public issue**. If a maintainer asks for it, share it privately.
 
 ### "does not translate" lines
 
