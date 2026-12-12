@@ -38,10 +38,13 @@ def check_text(text, field, *, question=False):
         raw = text.encode(codec, errors="replace")
         decoded = raw.decode("utf-8", errors="surrogateescape")
         for run in re.findall(r"[^\x00-\x7f\udc80-\udcff]+", decoded):
-            # Ordinary Cyrillic pairs like Чё and Тё can also form a single
-            # two-byte UTF-8 character in CP1251.
-            if codec == "cp1251" and len(run) == 1 and 0x100 <= ord(run) < 0x800:
-                continue
+            # A single recovered character can come from two Cyrillic
+            # letters (Гё, Вё, Чё). Check the original pair: the decoded
+            # code point alone cannot distinguish Гё from damage like Г©.
+            if codec == "cp1251" and len(run) == 1 and ord(run) < 0x800:
+                pair = run.encode("utf-8").decode(codec)
+                if re.fullmatch(r"[\u0400-\u04ff]{2}", pair):
+                    continue
             raise ValueError(f"{field}: likely UTF-8 decoded as {codec} (mojibake)")
 
 
