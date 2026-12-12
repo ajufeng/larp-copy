@@ -28,7 +28,7 @@ if [[ $1 == clone ]]; then
     exit 2
   fi
   mkdir larp
-  if [[ $MODE == late && "${*: -1}" == 240sec ]]; then
+  if [[ $MODE == late && "${*: -1}" == 50sec ]]; then
     touch larp/ready
     exit 0
   fi
@@ -55,6 +55,18 @@ exec "$@"
 STUB
 chmod +x "$scratch/rad" "$scratch/sleep" "$scratch/timeout"
 
+# Worst-case operation caps, including every seed connect and clone:
+# pass 1 = 10s start + 3s wait + 10s seed + 5*15s connect + 5*10s clone = 148s
+# restart = 3s stop + 45s wait = 48s
+# pass 2 = 10s start + 3s wait + 10s seed + 5*15s connect + 5*50s clone = 348s
+# Operation caps total 544s; timeout kill grace adds 20s, for 564s total.
+first_pass=$((10 + 3 + 10 + 5 * 15 + 5 * 10))
+second_pass=$((10 + 3 + 10 + 5 * 15 + 5 * 50))
+kill_grace=$((10 * 1 + 4 * 2 + 1 * 2))
+worst_case=$((first_pass + 3 + 45 + second_pass + kill_grace))
+test "$worst_case" -eq 564
+test "$worst_case" -lt 595
+
 run_phase() {
   export MODE=$1 CALLS="$scratch/$1.calls"
   mkdir "$scratch/run-$1"
@@ -71,16 +83,20 @@ run_phase() {
 run_phase late
 test "$status" -eq 0
 test -f "$scratch/run-late/larp/ready"
-test "$(grep -c '^rad clone ' "$CALLS")" -eq 16
-test "$(grep -c '^rad node start' "$CALLS")" -eq 4
-test "$(grep '^rad clone ' "$CALLS" | tail -n 1)" = 'rad clone rad:test larp --seed kedr --timeout 240sec'
-echo 'PASS: fresh clone retries and preserves the successful checkout'
+test "$(grep -c '^rad clone ' "$CALLS")" -eq 6
+test "$(grep -c '^rad node start' "$CALLS")" -eq 2
+grep -q '^timeout --kill-after=2s 10s rad node start$' "$CALLS"
+grep -q '^timeout --kill-after=2s 10s rad seed ' "$CALLS"
+grep -q '^timeout --kill-after=1s 10s rad clone ' "$CALLS"
+grep -q '^timeout --kill-after=1s 50s rad clone ' "$CALLS"
+echo 'PASS: fresh clone retries fit the deadline and preserve a late successful checkout'
 
 run_phase refuse
 test "$status" -eq 1
-test "$(grep -c '^rad clone ' "$CALLS")" -eq 20
+test "$(grep -c '^rad clone ' "$CALLS")" -eq 10
+test "$(grep -c '^rad node start' "$CALLS")" -eq 2
 grep -q 'clone phase exit 1' "$scratch/refuse.out"
-echo 'PASS: four failed seed passes stop the phase and clean up'
+echo 'PASS: both bounded seed passes stop and clean up'
 
 run_phase timeout
 test "$status" -eq 1

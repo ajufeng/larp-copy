@@ -90,9 +90,10 @@ jobs:
         run: |
           set -euo pipefail
           # BEGIN bounded-clone
+          trap 'timeout --kill-after=2s 8s rad node stop >/dev/null 2>&1 || true' EXIT
           # Release the delegate session on both success and failure. Give
           # cleanup its own short bound if the node has stopped responding.
-          trap 'timeout --kill-after=2s 8s rad node stop >/dev/null 2>&1 || true' EXIT
+
 
           # Limit the entire phase, including node restarts, to ten minutes.
           # The other mirror phases share the remaining job time.
@@ -102,32 +103,32 @@ jobs:
           rid=$1
           shift
 
-          for attempt in 1 2 3 4; do
+          for attempt in 1 2; do
             if (( attempt > 1 )); then
               echo "No seed completed the clone; waiting 45s before restarting the node."
-              rad node stop || true
+              timeout --kill-after=2s 3s rad node stop || true
               sleep 45
             fi
-            rad node start
+            timeout --kill-after=2s 10s rad node start
             sleep 3
             # The restarted node needs a seed policy before it can announce.
-            rad seed "$rid" --scope all --no-fetch
+            timeout --kill-after=2s 10s rad seed "$rid" --scope all --no-fetch
 
             for peer in "$@"; do
               rad node connect "$peer" --timeout 15sec || true
             done
 
-            # Session refusals return quickly. Early passes use a short cap;
-            # the last pass can spend longer on a reachable seed.
-            cap=45
-            if (( attempt == 4 )); then
-              cap=240
+            # Bound both the process and Radicle's own clone operation. The
+            # operation caps total 544s; kill grace adds 20s, leaving 31s inside 595s
+            cap=10
+            if (( attempt == 2 )); then
+              cap=50
             fi
             for peer in "$@"; do
               # This is the fresh clone in the ephemeral runner workspace.
               # Discard partial output before trying another seed.
               rm -rf -- larp
-              if rad clone "$rid" larp --seed "${peer%%@*}" --timeout "${cap}sec"; then
+              if timeout --kill-after=1s "${cap}s" rad clone "$rid" larp --seed "${peer%%@*}" --timeout "${cap}sec"; then
                 exit 0
               fi
             done
