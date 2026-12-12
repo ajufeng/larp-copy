@@ -93,12 +93,22 @@ impl Cache {
         self.flush_for(std::time::Duration::from_secs(2));
     }
 
+    /// Test barrier across crates. Wait for prior write attempts, including failed ones.
+    /// Never use this unbounded wait on the exit path.
+    #[doc(hidden)]
+    pub fn wait_for_writes_for_test(&self) {
+        let sender = self.inner.writer.get().and_then(Option::as_ref).expect("cache writer");
+        let (tx, rx) = sync_channel(1);
+        sender.send(WriteJob::Flush(tx)).expect("queue write barrier");
+        rx.recv().expect("writer acknowledged prior jobs");
+    }
+
     fn flush_for(&self, timeout: std::time::Duration) {
         let Some(Some(sender)) = self.inner.writer.get() else { return };
         let start = std::time::Instant::now();
         let (tx, rx) = sync_channel(1);
         let mut barrier = WriteJob::Flush(tx);
-        while start.elapsed() < timeout {
+        loop {
             match sender.try_send(barrier) {
                 Ok(()) => {
                     let _ = rx.recv_timeout(timeout.saturating_sub(start.elapsed()));
@@ -106,6 +116,9 @@ impl Cache {
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
                 Err(std::sync::mpsc::TrySendError::Full(job)) => barrier = job,
+            }
+            if start.elapsed() >= timeout {
+                return;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -632,7 +645,7 @@ mod tests {
         assert!(hit2);
         assert_eq!(val2, "decoded-in-memory");
 
-        cache.flush();
+        cache.wait_for_writes_for_test();
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 0);
         let path = cache.path_for(&key);
         assert_eq!(std::fs::read(&path).unwrap(), b"decoded-in-memory");
@@ -661,7 +674,7 @@ mod tests {
             .unwrap();
         assert!(!hit4);
         assert_eq!(val4, "v2-updated");
-        reopened.flush();
+        reopened.wait_for_writes_for_test();
         assert_eq!(std::fs::read(&path).unwrap(), b"v2-updated");
     }
 
@@ -680,16 +693,15 @@ mod tests {
         let state = cache.inner.pending.lock().unwrap();
         assert_eq!((state.entries.len(), state.bytes), (1, 16));
         drop(state);
-        let start = std::time::Instant::now();
-        cache.flush_for(Duration::from_millis(20));
+        cache.flush_for(Duration::ZERO);
         let held = receiver.try_recv().unwrap();
         // Queue space is now available but not enough byte budget.
         cache.enqueue_write("excess".into(), vec![0; PENDING_BYTES], false);
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 16);
-        cache.flush_for(Duration::from_millis(20));
+        cache.flush_for(Duration::ZERO);
         drop(dir);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(matches!(receiver.try_recv().unwrap(), WriteJob::Flush(_)));
+        let WriteJob::Flush(ack) = receiver.try_recv().unwrap() else { panic!("expected barrier") };
+        assert!(ack.send(()).is_err(), "flush must have stopped waiting");
         assert!(receiver.recv().is_err());
         drop(held);
     }
@@ -702,7 +714,7 @@ mod tests {
         std::fs::write(path.parent().unwrap(), b"not a directory").unwrap();
         let result = dir.0.get_or_insert_with(&key, |_| None, || Ok((42, vec![1]))).unwrap();
         assert_eq!(result, (42, false));
-        dir.0.flush();
+        dir.0.wait_for_writes_for_test();
         assert_eq!(dir.0.inner.pending.lock().unwrap().bytes, 0);
     }
 }

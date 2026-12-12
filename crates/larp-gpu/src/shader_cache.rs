@@ -805,7 +805,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
 
-    cache.flush();
+    cache.wait_for_writes_for_test();
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
         lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
@@ -1003,7 +1003,7 @@ mod tests {
         assert_eq!(meta1.threads, Some([8, 8, 1]));
         assert!(!meta1.stores);
 
-        cache.flush();
+        cache.wait_for_writes_for_test();
         let reopened = Cache::open(&dir.0).unwrap();
         let (shader2, meta2) = cached_with(
             &reopened,
@@ -1075,7 +1075,7 @@ mod tests {
         .unwrap();
         assert_eq!(translated.load(Ordering::Relaxed), 1);
         assert_eq!(updated_shader, sample_shader);
-        reopened.flush();
+        reopened.wait_for_writes_for_test();
     }
 
     #[test]
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(shader2, shader);
         assert_eq!(meta2, meta);
 
-        cache.flush();
+        cache.wait_for_writes_for_test();
         assert!(path.is_file(), "background writer must persist VSH2 file on flush");
         let disk_entry = decode_entry(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(disk_entry.shader, shader);
