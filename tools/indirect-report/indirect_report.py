@@ -14,7 +14,7 @@ from typing import Any
 OP_RE = re.compile(r"^op (?P<op>\d+) stage (?P<stage>.*)$")
 VIEW_RE = re.compile(
     r"^\s{2}indirect arguments (?P<address>0x[0-9a-fA-F]+) "
-    r"(?P<length>\d+) bytes(?: \((?P<note>.*)\))?$"
+    r"(?P<length>\d+) bytes(?: \((?P<note>.*?)\))?(?: (?P<host_status>host .+))?$"
 )
 RECORDS_RE = re.compile(r"(?P<count>\d+) record\(s\) of (?P<stride>\d+) bytes")
 KIND_RE = re.compile(r"\bkind\s+(\d+)\b")
@@ -25,7 +25,7 @@ KIND_NAMES = {
     0: "draw",
     1: "draw-indexed",
     2: "dispatch",
-    3: "mesh-dispatch",
+    10: "mesh-dispatch",
 }
 
 
@@ -59,7 +59,7 @@ class IndirectRecord:
 
 
 def words_from_line(line: str, prefix: str) -> list[int] | None:
-    text = line.strip()
+    text = line.lstrip().rstrip("\r\n")
     if not text.startswith(prefix):
         return None
     tokens = text[len(prefix) :].split()
@@ -87,7 +87,7 @@ def decode_one(kind: int, words: list[int]) -> dict[str, int]:
             "base_vertex": base_vertex,
             "start_instance": words[4],
         }
-    if kind in (2, 3) and len(words) >= 3:
+    if kind in (2, 10) and len(words) >= 3:
         return {
             "group_count_x": words[0],
             "group_count_y": words[1],
@@ -119,6 +119,19 @@ def decode_records(
     ]
 
 
+def _parse_host_status(text: str) -> tuple[str, str | None]:
+    if ": same" in text:
+        if "host cut at the end" in text:
+            return "same-truncated", "host copy is shorter than title data"
+        return "same", None
+    if ": DIFFERS" in text:
+        return "differs", None
+    if text.startswith("host not read:"):
+        reason = text.split("host not read:", 1)[1].split("; title", 1)[0].strip()
+        return "not-read", reason
+    return "unknown", None
+
+
 def parse_view_block(
     lines: list[str],
     start: int,
@@ -137,30 +150,21 @@ def parse_view_block(
     count = int(records_match.group("count")) if records_match else None
     stride = int(records_match.group("stride")) if records_match else None
 
-    host_status = "unknown"
-    host_reason: str | None = None
+    host_status, host_reason = _parse_host_status(match.group("host_status") or "")
     title_words: list[int] | None = None
     host_words: list[int] | None = None
 
     for line in lines[start + 1 : min(start + 6, len(lines))]:
         if OP_RE.match(line) or VIEW_RE.match(line):
             break
-        if line.startswith(" host "):
-            if ": same" in line and "host cut at the end" in line:
-                host_status = "same-truncated"
-                host_reason = "host copy is shorter than title data"
-            elif ": same" in line:
-                host_status = "same"
-            elif ": DIFFERS" in line:
-                host_status = "differs"
-            elif "host not read:" in line:
-                host_status = "not-read"
-                host_reason = line.split("host not read:", 1)[1].split("; title", 1)[0].strip()
+        if line.startswith(" host ") and host_status == "unknown":
+            host_status, host_reason = _parse_host_status(line.strip())
         elif line.startswith("    both "):
             both = words_from_line(line, "both ")
             if both is not None:
                 title_words = both
-                host_words = both
+                if host_status != "same-truncated":
+                    host_words = both
         elif line.startswith("    title "):
             title_words = words_from_line(line, "title ")
         elif line.startswith("    host "):
@@ -181,7 +185,6 @@ def parse_view_block(
         title_words=title_words,
         host_words=host_words,
     )
-
 
 def parse_bytes_file(path: Path) -> list[IndirectRecord]:
     frame_match = FRAME_RE.match(path.name)

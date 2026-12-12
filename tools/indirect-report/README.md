@@ -9,6 +9,8 @@ Create a capture folder, then launch LARP with these environment variables:
     $env:LARP_CAPTURE = "$env:TEMP\larp-indirect-capture"
     $env:LARP_DUMP_DRAW_BYTES = "f22a76fcb967ee59"
 
+Build LARP with the `diagnostics` feature enabled before launching. `LARP_DUMP_DRAW_BYTES` is diagnostic-only; use it for temporary captures, not as a normal gameplay setting.
+
 Create the capture folder before launching. In game, press **F7** shortly before reproducing the issue, or create a file named **now** in the capture folder. The on-demand capture records the relevant frame stretch without dumping every frame. LARP_DUMP_TARGETS=1 is not needed for this tool.
 
 ## Decode
@@ -17,6 +19,6 @@ Create the capture folder before launching. In game, press **F7** shortly before
 
 Use --json for machine-readable output, or omit --op to list every captured indirect operation.
 
-The title values are the argument words read from title memory when the operation was recorded. The host values are the host copy read back from the command list. A difference is important: it means the layer's copy differs from the title's source bytes. If the host copy was not read (for example, when execution was split through a GPU scratch buffer), the report preserves the title values and explains why host values are unavailable.
+The title values are the argument words read from title memory when the operation was recorded. The host values are the host copy read back from the command list. A difference is important: it means the layer's copy differs from the title's source bytes. If the host copy was not read (for example, when execution was split through a GPU scratch buffer), the report preserves the title values and explains why host values are unavailable. The host status is appended to the same indirect-arguments header line. A `same-truncated` status leaves host records unavailable rather than treating the shared prefix as a complete host copy.
 
-For a compute dispatch, the first three 32-bit little-endian words are group_count_x, group_count_y, and group_count_z.
+The tool recognizes D3D12 indirect kinds 0 (draw), 1 (indexed draw), 2 (compute dispatch), and 10 (mesh dispatch); unknown kinds remain raw words. For a compute or mesh dispatch, the first three 32-bit little-endian words are group_count_x, group_count_y, and group_count_z.
