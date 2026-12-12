@@ -1010,8 +1010,43 @@ fn record_set_lock(set: u64) -> &'static std::sync::Mutex<()> {
     &RECORD_SET_LOCKS[(set >> 3) as usize % RECORD_SET_LOCKS.len()]
 }
 
+// Never evict an address, even on reuse. None in an occupied slot means shared
+// for the rest of the process. If all 64 candidate slots are occupied, the
+// address stays ineligible because no slot can ever become vacant again.
+fn record_set_owned(set: u64) -> bool {
+    use std::{sync::Mutex, thread};
+
+    type Slot = Option<(u64, Option<thread::ThreadId>)>;
+    const CAPACITY: usize = 4096;
+    static OWNERS: Mutex<[Slot; CAPACITY]> = Mutex::new([None; CAPACITY]);
+
+    let current = Some(thread::current().id());
+    let Ok(mut slots) = OWNERS.lock() else { return false };
+    let start = (set >> 3) as usize % CAPACITY;
+    let (left, right) = slots.split_at_mut(start);
+    for slot in right.iter_mut().chain(left).take(64) {
+        match slot {
+            None => {
+                *slot = Some((set, current));
+                return true;
+            }
+            Some((address, owner)) if *address == set => {
+                if *owner != current {
+                    *owner = None;
+                }
+                return owner.is_some();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
-    // Reject reentry before locking, including a helper recursively pushing another set.
+    // Even a recursive push can reveal a second producer. Never hold the
+    // ownership table across a callback lock or a call into the title.
+    let owned = record_set_owned(set);
+    // Reject reentry before taking the callback lock.
     if RECORD_SET_BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
         return;
     }
@@ -1023,7 +1058,11 @@ fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
     }
     let _busy = BusyGuard;
     if let Ok(_guard) = record_set_lock(set).lock() {
-        visit();
+        // A shared set must still wait for an in-flight callback before
+        // returning to the original push. Recheck after waiting.
+        if owned && record_set_owned(set) {
+            visit();
+        }
     }
 }
 
@@ -1351,28 +1390,61 @@ mod record_set_guard_tests {
     }
 
     #[test]
-    fn same_set_serializes_threads_and_skips_recursion() {
+    fn second_thread_permanently_disables_intervention_for_only_that_set() {
         use super::{record_set_lock, with_record_set_lock};
         use std::sync::{TryLockError, mpsc};
 
         const SET: u64 = 0x1238;
+        const COLLISION: u64 = SET + 4096 * 8;
+        let mut visits = 0;
+        with_record_set_lock(SET, || visits += 1);
         let (ready, waiting) = mpsc::channel();
         let mut worker = None;
         with_record_set_lock(SET, || {
+            visits += 1;
             with_record_set_lock(SET, || panic!("recursive entry"));
             worker = Some(std::thread::spawn(move || {
                 assert!(matches!(record_set_lock(SET).try_lock(), Err(TryLockError::WouldBlock)));
                 ready.send(()).unwrap();
                 let mut entered = false;
                 with_record_set_lock(SET, || entered = true);
-                assert!(entered);
+                assert!(!entered);
+                with_record_set_lock(SET, || panic!("second thread regained access"));
             }));
             waiting.recv().unwrap();
         });
         worker.unwrap().join().unwrap();
-        let mut reused = false;
-        with_record_set_lock(SET, || reused = true);
-        assert!(reused);
+        assert_eq!(visits, 2);
+        with_record_set_lock(SET, || panic!("original owner regained access"));
+        with_record_set_lock(COLLISION, || visits += 1);
+        assert_eq!(visits, 3);
+    }
+
+    #[test]
+    fn saturated_owner_slots_never_evict_or_admit_untracked_sets() {
+        use super::record_set_owned;
+
+        let address = |i: u64| 0x6000 + i * 4096 * 8;
+        for i in 0..64 {
+            assert!(record_set_owned(address(i)));
+        }
+        assert!(!record_set_owned(address(64)));
+        assert!(record_set_owned(address(0)));
+        assert!(!record_set_owned(address(64)));
+    }
+
+    #[test]
+    fn recursive_push_also_observes_ownership() {
+        use super::with_record_set_lock;
+
+        std::thread::spawn(|| {
+            with_record_set_lock(0x4560, || {
+                with_record_set_lock(0x4568, || panic!("recursive entry"));
+            });
+        })
+        .join()
+        .unwrap();
+        with_record_set_lock(0x4568, || panic!("missed recursive producer"));
     }
 
     use super::{
