@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 36] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -68,6 +68,14 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_TRACY_WAIT",
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
+    "LARP_TITLE_TEXTURES_IN_HEAPS",
+    "LARP_ANTILAG2",
+    "LARP_SWAP_BUFFERS",
+    "LARP_EVEN_PACING",
+    "LARP_SWEEP_SETTLE",
+    "LARP_INLINE_SMALL_COPIES",
+    "LARP_UMA_SINGLE_COPY",
+    "LARP_FSR_VERSION",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
@@ -92,6 +100,11 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -441,6 +454,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/manifest.rs", include_str!("manifest.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+    ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
     ("resource.rs", include_str!("../resource.rs")),
     ("root.rs", include_str!("../root.rs")),
@@ -484,9 +498,10 @@ struct Parts {
     /// A device known to lack native 16-bit ops refuses replacements that use them.
     native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
-    /// (`super::samplers::identity`): the list's, as many of them as were
-    /// placed, or unordered.
-    samplers: Vec<u8>,
+    /// (`super::samplers::identity`): the order's places (the title's, and
+    /// under Wine the listed samplers past them), as many as were placed, or
+    /// unordered.
+    samplers: &'static [u8],
     /// The loaded D3D12 runtime's modules: path, size and time.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
@@ -520,7 +535,7 @@ impl Parts {
             Some(false) => 1,
             Some(true) => 2,
         }]);
-        part(&self.samplers);
+        part(self.samplers);
         for module in &self.modules {
             part(module);
         }
@@ -587,10 +602,25 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    // The host can resolve the same environment to different translation settings.
+    hash.update(&[
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::defer_pixel_discards()),
+        u8::from(larp_shader::emit::single_return()),
+    ]);
+    let quads = larp_shader::emit::no_live_quads_key();
+    feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    if larp_shader::emit::ps_keep_waterfall_enabled() {
+        hash.update(b"ps_keep_waterfall");
+    }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -757,7 +787,7 @@ mod tests {
             depth_bounds: false,
             is_amd: false,
             native_16bit_ops: None,
-            samplers: b"title places".to_vec(),
+            samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
@@ -819,11 +849,11 @@ mod tests {
             ("is amd", |p| p.is_amd = true),
             ("native 16-bit supported", |p| p.native_16bit_ops = Some(true)),
             ("native 16-bit unsupported", |p| p.native_16bit_ops = Some(false)),
-            // The static samplers' places: part of the list, or no order kept.
+            // The static samplers' places: part of the order, or no order kept.
             ("samplers in part", |p| {
-                p.samplers.extend(25u32.to_le_bytes())
+                p.samplers = b"title places\x19\0\0\0"
             }),
-            ("samplers unordered", |p| p.samplers = b"unordered".to_vec()),
+            ("samplers unordered", |p| p.samplers = b"unordered"),
             ("d3d12", |p| p.modules[0].push(b'!')),
             ("d3d12core", |p| p.modules[1] = b"D3D12Core.dll: C:/w/D3D12Core.dll".to_vec()),
             ("env value", |p| p.env[0].1 = b"2".to_vec()),
@@ -871,6 +901,27 @@ mod tests {
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    /// The view-age switch is read only where lists are recorded
+    /// (`texevents`), so an A/B of it - every word it takes, in either
+    /// spelling of the name, set or cleared - keeps the warm manifest and
+    /// leaves the identity's bytes as they were.
+    #[test]
+    fn the_view_age_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
         }
     }
 
@@ -926,6 +977,13 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
+            ("LARP_ANTILAG2", "1"),
+            ("LARP_SWAP_BUFFERS", "3"),
+            ("LARP_EVEN_PACING", "1"),
+            ("LARP_SWEEP_SETTLE", "1"),
+            ("LARP_INLINE_SMALL_COPIES", "1"),
+            ("LARP_UMA_SINGLE_COPY", "1"),
+            ("LARP_FSR_VERSION", "3.1"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
