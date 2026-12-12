@@ -1334,21 +1334,32 @@ mod tests {
         run_cases(&inline_lo, &[[0x0000, 0, 0, 0]], |label, _, got| {
             assert_eq!(got & 0xFFFF, 0x3c00, "{label}: inline f16 low half is 1.0h");
         });
-        let inline_hi = with_host_native16(true, || {
-            let mut w = vop3_opsel(0x132, 6, 242, vgpr(2), 0, 1, 0).to_vec();
-            w.push(vop1(0x001, 0, vgpr(6)));
-            build_cs(&w)
-        });
-        run_cases(&inline_hi, &[[0x0000, 0x8000, 0, 0]], |label, _, got| {
-            assert_eq!(got & 0xFFFF, 0x0000, "{label}: inline f16 high half is +0.0h");
-        });
-        let inline_neg = with_host_native16(true, || {
-            let mut w = vop3_opsel(0x132, 7, 242, vgpr(2), 0, 1, 1).to_vec();
-            w.push(vop1(0x001, 0, vgpr(7)));
-            build_cs(&w)
-        });
-        run_cases(&inline_neg, &[[0x0000, 0x8000, 0, 0]], |label, _, got| {
-            assert_eq!(got & 0xFFFF, 0x8000, "{label}: negated inline f16 high half is -0.0h");
-        });
+        // A driver can fold x + literal zero to x, losing the sign change for -0.
+        // Multiply by a runtime unit instead to observe the inline sign directly.
+        for neg in [0, 1] {
+            let inline = with_host_native16(true, || {
+                build_cs(&vop3_opsel(0x135, 0, 242, vgpr(2), 0, 1, neg))
+            });
+            assert_ne!(sfi0_flags(&inline.dxil) & 0x4_0000, 0);
+            run_cases(&inline, &[[0, 0x3c00, 0, 0], [0, 0xbc00, 0, 0]], |label, i, got| {
+                let sign = (u32::from(neg) ^ i as u32) << 15;
+                assert_eq!(got & 0xffff, sign, "{label}: inline high half neg={neg}, case {i}");
+            });
+        }
+    }
+
+    #[test]
+    fn signed_zero_add_uses_two_runtime_operands() {
+        let add = vop3(0x132, 0, vgpr(1), vgpr(2), 0);
+        let cases = [[0x8000, 0, 0, 0], [0x8000, 0x8000, 0, 0], [0, 0x8000, 0, 0]];
+        let check = |label: &str, i: usize, got: u32| {
+            assert_eq!(got & 0xffff, [0, 0x8000, 0][i], "{label}: signed zero add {i}");
+        };
+        let fallback = with_host_native16(false, || build_cs(&add));
+        let native = with_host_native16(true, || build_cs(&add));
+        assert_eq!(sfi0_flags(&fallback.dxil) & 0x4_0000, 0);
+        assert_ne!(sfi0_flags(&native.dxil) & 0x4_0000, 0);
+        run_fallback_cases(&fallback, &cases, check);
+        run_cases(&native, &cases, check);
     }
 }
