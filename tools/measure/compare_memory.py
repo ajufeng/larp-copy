@@ -11,6 +11,7 @@ from pathlib import Path
 
 SCHEMA_ID = "larp-memory-pressure@1"
 REPORT_SCHEMA_ID = "larp-memory-comparison@1"
+MIN_SAMPLE_COVERAGE = 0.90
 METRICS = (
     ("peak_process_working_set_mib", "Peak process working set", "MiB", "lower"),
     ("peak_process_private_mib", "Peak process private", "MiB", "lower"),
@@ -105,17 +106,26 @@ def compare(
         )
     if left_samples == 0 or right_samples == 0:
         warnings.append("At least one capture contains no samples.")
-    else:
-        left_coverage = left_samples * left_interval / (left_duration * 1000.0)
-        right_coverage = right_samples * right_interval / (right_duration * 1000.0)
-        if (
-            max(left_coverage, right_coverage) / min(left_coverage, right_coverage)
-            > 1.10
-        ):
+
+    left_coverage = left_samples * left_interval / (left_duration * 1000.0)
+    right_coverage = right_samples * right_interval / (right_duration * 1000.0)
+    for label, samples, coverage in (
+        (before_label, left_samples, left_coverage),
+        (after_label, right_samples, right_coverage),
+    ):
+        if samples > 0 and coverage < MIN_SAMPLE_COVERAGE:
             warnings.append(
-                "Sample coverage differs by more than 10% relative to duration and interval; "
-                "check capture completeness."
+                f"{label} sample coverage is incomplete ({coverage:.1%} of the requested window; "
+                f"expected at least {MIN_SAMPLE_COVERAGE:.0%})."
             )
+
+    if left_samples > 0 and right_samples > 0 and (
+        max(left_coverage, right_coverage) / min(left_coverage, right_coverage) > 1.10
+    ):
+        warnings.append(
+            "Sample coverage differs by more than 10% relative to duration and interval; "
+            "check capture completeness."
+        )
     if left_samples < 2 or right_samples < 2:
         warnings.append("At least one capture has fewer than two samples.")
 

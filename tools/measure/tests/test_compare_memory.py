@@ -81,6 +81,20 @@ class CompareMemoryTests(unittest.TestCase):
         self.assertTrue(any("duration" in warning.lower() for warning in warnings))
         self.assertTrue(any("interval" in warning.lower() for warning in warnings))
 
+    def test_sample_coverage_warns_when_both_captures_are_incomplete(self):
+        before = summary({}, duration=300, interval=1000)
+        after = summary({}, duration=300, interval=1000)
+        before["metrics"]["samples"] = 2
+        after["metrics"]["samples"] = 2
+
+        warnings = cm.compare(before, after)["warnings"]
+
+        self.assertTrue(
+            any("Before" in warning and "90%" in warning for warning in warnings)
+        )
+        self.assertTrue(
+            any("After" in warning and "90%" in warning for warning in warnings)
+        )
     def test_sample_coverage_warns_when_capture_is_incomplete(self):
         before = summary({}, duration=300, interval=1000)
         after = summary({}, duration=315, interval=1000)
