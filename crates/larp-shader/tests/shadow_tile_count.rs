@@ -9,11 +9,7 @@ const WRITE: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.comp
 /// The code from `uint mask` to the end of the class selection, without comments and
 /// indentation.
 fn classes(source: &str) -> Vec<&str> {
-    let lines: Vec<&str> = source
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let lines = code(source);
     let start = lines
         .iter()
         .position(|l| l.starts_with("uint mask = 0u;"))
@@ -47,4 +43,187 @@ fn the_count_depends_on_no_wave_size() {
         !code.contains("Wave"),
         "a wave operation or WaveSize in the count"
     );
+}
+
+/// The lines of `source` without comments and indentation, empty ones left out.
+fn code(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Where `block` begins in `lines` as consecutive lines, if it does.
+fn find(lines: &[&str], block: &[&str]) -> Option<usize> {
+    lines.windows(block.len()).position(|w| w == block)
+}
+
+/// The one line of `lines` that `is` takes; `what` names it in the failure.
+fn only<'a>(lines: &[&'a str], what: &str, is: impl Fn(&str) -> bool) -> &'a str {
+    let found: Vec<&str> = lines.iter().copied().filter(|l| is(l)).collect();
+    assert_eq!(found.len(), 1, "one line {what}: {found:?}");
+    found[0]
+}
+
+/// The one line of `lines` that begins with `start`.
+fn line<'a>(lines: &[&'a str], start: &str) -> &'a str {
+    only(lines, &format!("begins with {start:?}"), |l| {
+        l.starts_with(start)
+    })
+}
+
+/// The tile, its liveness and its word, right before the class selection.
+const TILE: &[&str] = &[
+    "uint gid = (group << 10u) + t;",
+    "bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) \
+     && gid < count;",
+    "uint word = live ? asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x) : 0u;",
+];
+
+/// The 25 counters cleared, and every thread past the clearing before any thread adds.
+const CLEARED: &[&str] = &[
+    "if (t < 25u)",
+    "counts[t] = 0u;",
+    "GroupMemoryBarrierWithGroupSync();",
+];
+
+/// Right after the class selection: one added to the counter of each class in the tile's
+/// mask (empty for a tile that is not live), then every thread past all the adds.
+const ADDED: &[&str] = &[
+    "[unroll]",
+    "for (uint c = 0u; c < 25u; c += 1u)",
+    "{",
+    "if ((mask & (1u << c)) != 0u)",
+    "InterlockedAdd(counts[c], 1u);",
+    "}",
+    "GroupMemoryBarrierWithGroupSync();",
+];
+
+/// Right after the adds: threads 0-24 store the group's totals, class c at byte
+/// `group * 100 + 4 c` of table 1 +0x40, only when thread 0 is live; then the program ends.
+const STORED: &[&str] = &[
+    "uint gid0 = group << 10u;",
+    "bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) \
+     && gid0 < count;",
+    "if (live0 && t < 25u)",
+    "{",
+    "uint be = list_word(table1, 64u);",
+    "uint bs = view_shift(be);",
+    "RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];",
+    "uint off = group * 100u + (t << 2u);",
+    "uint off_s = off + bs;",
+    "bv.Store(min(off_s < bs ? off : off_s, MAX_BYTE), counts[t]);",
+    "}",
+    "}",
+];
+
+/// The writer fills each class's list from the totals stored here, so they must be exactly
+/// the live tiles of each class in the group: each such tile adds one to its classes'
+/// group-shared counters, between a barrier after the clearing and one before the store.
+#[test]
+fn the_count_adds_each_live_tile_to_its_classes_and_stores_the_totals() {
+    let lines = code(COUNT);
+    let class = classes(COUNT);
+    let class_at = find(&lines, &class).expect("the class selection in the count");
+    let class_end = class_at + class.len();
+    let tile_at = class_at
+        .checked_sub(TILE.len())
+        .expect("the tile before the classes");
+
+    assert_eq!(find(&lines, TILE), Some(tile_at), "the tile");
+    let cleared = find(&lines, CLEARED).expect("the counters cleared");
+    assert!(
+        cleared < tile_at,
+        "the counters cleared before the tile is read"
+    );
+    assert_eq!(find(&lines, ADDED), Some(class_end), "the adds");
+    assert_eq!(
+        find(&lines, STORED),
+        Some(class_end + ADDED.len()),
+        "the store"
+    );
+    assert_eq!(
+        class_end + ADDED.len() + STORED.len(),
+        lines.len(),
+        "the store ends the program"
+    );
+
+    let counters: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("counts"))
+        .collect();
+    assert_eq!(
+        counters,
+        [
+            "groupshared uint counts[25];",
+            "counts[t] = 0u;",
+            "InterlockedAdd(counts[c], 1u);",
+            "bv.Store(min(off_s < bs ? off : off_s, MAX_BYTE), counts[t]);",
+        ],
+        "the counters are used only to clear, add and store"
+    );
+
+    // The blocks can fail to match: the writer counts by waves, not with these adds.
+    assert_eq!(find(&code(WRITE), ADDED), None);
+}
+
+/// The count and the writer must run on the same groups of the same tiles and read the same
+/// word through the same view type, with the same constants, or a tile is counted in one
+/// class or group and listed in another: the same interface, helpers and bounds, the same
+/// group, tables, constants, picture edges and word.
+#[test]
+fn the_count_and_the_writer_read_the_tile_alike() {
+    let count = code(COUNT);
+    let write = code(WRITE);
+    for start in [
+        "cbuffer UserData",
+        "ByteAddressBuffer table_lists",
+        "ByteAddressBuffer view_shifts",
+        "static const uint MAX_BYTE",
+        "static const uint MAX_ELEMENT",
+        "uint list_word(",
+        "uint view_shift(",
+        "[numthreads(",
+        "uint4 u =",
+        "uint table0 =",
+        "uint table1 =",
+        "uint group =",
+        "uint ce =",
+        "bool ce_heap =",
+        "ByteAddressBuffer cv =",
+        "uint4 k =",
+        "uint count =",
+        "RWBuffer<",
+        "uint se =",
+        "uint ss =",
+        "ByteAddressBuffer sv =",
+        "float edge_x =",
+        "float edge_y =",
+    ] {
+        assert_eq!(line(&count, start), line(&write, start), "{start}");
+    }
+    assert_eq!(word_read(&count), word_read(&write));
+
+    // Tiles in a row: the count keeps a zero from dividing by it; the two agree otherwise.
+    assert_eq!(line(&count, "uint width ="), "uint width = max(k.z, 1u);");
+    assert_eq!(line(&write, "uint width ="), "uint width = k.z;");
+}
+
+/// The expression that reads the tile's word (element 2 count + gid), from `asuint(` or
+/// `words[` to the end of the expression.
+fn word_read<'a>(lines: &[&'a str]) -> &'a str {
+    let l = only(lines, "reads the tile's word", |l| {
+        l.contains("words[min((count << 1u) + gid,")
+    });
+    let from = l
+        .find("asuint(words[")
+        .or_else(|| l.find("words["))
+        .expect("the read");
+    let end = l
+        .strip_suffix(" : 0u;")
+        .or_else(|| l.strip_suffix(';'))
+        .expect("the read's end");
+    &l[from..end.len()]
 }
