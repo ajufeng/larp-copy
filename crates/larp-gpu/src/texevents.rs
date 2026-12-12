@@ -5240,6 +5240,8 @@ mod tests {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
