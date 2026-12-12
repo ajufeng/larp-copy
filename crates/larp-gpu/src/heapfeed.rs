@@ -199,6 +199,8 @@ pub(crate) struct Queued {
 
 /// The card buffer and what it is of.
 struct Heap {
+    /// Persistent CPU mapping held by the shadow below, if supported.
+    mapping: Option<usize>,
     /// Title memory `[start, end)`: the heap's title buffer.
     start: usize,
     end: usize,
@@ -794,6 +796,19 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        // Keep the initial fill and any pending staged writes in queue order.
+        // Never block on submission while holding the feed lock.
+        if let Some(base) = self.heap.as_ref().and_then(|heap| heap.mapping)
+            && self.pending_small.is_empty() && self.queued.is_empty()
+            && let Some(host) = crate::host::host_if_initialized()
+            && host.try_idle_feed_write(|| {
+                // SAFETY: the feed lock keeps the mapping alive and the
+                // caller clipped this piece to the heap and excluded card ranges.
+                take(from, unsafe { (base as *mut u8).add(from - start) }, byte_len);
+            })
+        {
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -871,7 +886,7 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapping: Option<usize>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -911,7 +926,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { mapping, start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
