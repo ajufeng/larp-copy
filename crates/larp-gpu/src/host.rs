@@ -133,6 +133,9 @@ pub(crate) struct Host {
     uma: bool,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
+    /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
+    /// the count is not known ([`Host::graphics_queues`]).
+    graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3684,6 +3687,7 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             }),
         )?;
+        let graphics_queues = crate::vkqueue::graphics_queues(&device, &queue);
         let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let compute_fence: ID3D12Fence =
             step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
@@ -3831,6 +3835,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             uma,
             cache_coherent_uma,
+            graphics_queues,
         })
     }
 }
@@ -17306,54 +17311,61 @@ mod meter_tests {
 
     #[test]
     fn a_wait_within_a_frames_budget_is_a_wait_too() {
-        use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
-        use crate::pipeline::since_report;
-        let _serial = serial();
-        let _waits = crate::pipeline::make_testing::counted_waits();
-        since_report();
-        budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
-        let r = since_report();
-        assert_eq!((r.waiting_now, r.making_now, r.waits), (0, 0, 1), "{r:?}");
-        assert!(r.waited_us >= 3_000 && r.longest_us == r.waited_us, "{r:?}");
+        alone("a_wait_within_a_frames_budget_is_a_wait_too", || {
+            use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
+            use crate::pipeline::since_report;
+            let _serial = serial();
+            let _waits = crate::pipeline::make_testing::counted_waits();
+            since_report();
+            budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
+            let r = since_report();
+            assert_eq!((r.waiting_now, r.making_now, r.waits), (0, 0, 1), "{r:?}");
+            assert!(r.waited_us >= 3_000 && r.longest_us == r.waited_us, "{r:?}");
+        });
     }
 
     #[test]
     fn reports_beside_waits_ending_on_other_threads_take_each_wait_whole() {
-        use crate::pipeline::make_testing::{wait_begins, wait_ends};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        const THREADS: u64 = 4;
-        const EACH: u64 = 20_000;
-        const US: u64 = 1_000;
-        let _serial = serial();
-        let _waits = crate::pipeline::make_testing::counted_waits();
-        crate::pipeline::since_report();
-        let finished = AtomicU64::new(0);
-        let (mut reports, mut ended) = (0u64, 0u64);
-        let mut check = |r: crate::pipeline::SinceReport| {
-            assert_eq!(r.waited_us, r.waits * US, "{r:?}");
-            assert_eq!(r.longest_us, if r.waits == 0 { 0 } else { US }, "{r:?}");
-            assert!(r.waiting_now <= THREADS, "{r:?}");
-            reports += 1;
-            ended += r.waits;
-            r
-        };
-        std::thread::scope(|s| {
-            for _ in 0..THREADS {
-                s.spawn(|| {
-                    for _ in 0..EACH {
-                        wait_begins();
-                        wait_ends(US);
+        alone(
+            "reports_beside_waits_ending_on_other_threads_take_each_wait_whole",
+            || {
+                use crate::pipeline::make_testing::{wait_begins, wait_ends};
+                use std::sync::atomic::{AtomicU64, Ordering};
+                const THREADS: u64 = 4;
+                const EACH: u64 = 20_000;
+                const US: u64 = 1_000;
+                let _serial = serial();
+                let _waits = crate::pipeline::make_testing::counted_waits();
+                crate::pipeline::since_report();
+                let finished = AtomicU64::new(0);
+                let (mut reports, mut ended) = (0u64, 0u64);
+                let mut check = |r: crate::pipeline::SinceReport| {
+                    assert_eq!(r.waited_us, r.waits * US, "{r:?}");
+                    assert_eq!(r.longest_us, if r.waits == 0 { 0 } else { US }, "{r:?}");
+                    assert!(r.waiting_now <= THREADS, "{r:?}");
+                    reports += 1;
+                    ended += r.waits;
+                    r
+                };
+                std::thread::scope(|s| {
+                    for _ in 0..THREADS {
+                        s.spawn(|| {
+                            for _ in 0..EACH {
+                                wait_begins();
+                                wait_ends(US);
+                            }
+                            finished.fetch_add(1, Ordering::Relaxed);
+                        });
                     }
-                    finished.fetch_add(1, Ordering::Relaxed);
+                    while finished.load(Ordering::Relaxed) < THREADS {
+                        check(crate::pipeline::since_report());
+                    }
                 });
-            }
-            while finished.load(Ordering::Relaxed) < THREADS {
-                check(crate::pipeline::since_report());
-            }
-        });
-        let last = check(crate::pipeline::since_report());
-        assert_eq!(last.waiting_now, 0);
-        assert_eq!(ended, THREADS * EACH, "over {reports} reports");
+                let last = check(crate::pipeline::since_report());
+                assert_eq!(last.waiting_now, 0);
+                assert_eq!(ended, THREADS * EACH, "over {reports} reports");
+            },
+        );
     }
 
     #[test]
@@ -19546,6 +19558,17 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// How many Vulkan queues vkd3d-proton has in the family the graphics
+    /// queue runs on, and from where, read once when the device was made
+    /// ([`crate::vkqueue::graphics_queues`]); an error says why it is not
+    /// known (always on a native D3D12 driver).
+    pub(crate) fn graphics_queues(&self) -> Result<crate::vkqueue::GraphicsQueues, &str> {
+        self.graphics_queues
+            .as_ref()
+            .copied()
+            .map_err(String::as_str)
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
