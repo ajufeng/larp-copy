@@ -2884,6 +2884,7 @@ impl Host {
         let mut held = vec![buffer];
         held.extend(queued.into_iter().filter(|q| q.arena.is_none()).map(|q| q.buffer));
         EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).push((value, held));
+        drop(_lock);
         release_early(self);
     }
 }
