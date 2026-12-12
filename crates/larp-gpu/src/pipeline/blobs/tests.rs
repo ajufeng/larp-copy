@@ -837,10 +837,8 @@ fn benchmark_parallel_blob_drain() {
         (total.saturating_sub(enqueue)).as_secs_f64() * 1000.0,
         queue_peak(),
     );
-    }
 }
 
-#[test]
 /// Pins a blob's name on disk, root signature and static sampler places
 /// included: a change renames every cached pipeline, compiled once more.
 #[test]
