@@ -1,6 +1,6 @@
 # Shader replacement audit
 
-Compare two extracted LARP shader-replacement directories and optionally their play logs. The tool is read-only and uses only the Python standard library.
+Compare two extracted LARP shader-replacement directories and optionally their play logs. The tool is read-only and uses only the Python standard library. It requires Python 3.9 or newer on Windows or Linux; no third-party packages are needed.
 
 Example PowerShell invocation:
 
@@ -12,7 +12,7 @@ Example Linux invocation:
 
 The report lists added, removed, and content-changed files with SHA-256 hashes and byte sizes. It pairs `.interface` sidecars with matching `.dxil` files using case-insensitive relative-path keys (preserving original paths in the report), and compares the latest shader-replacement and static-sampler log summaries. Add `--json` for machine-readable output. Add `--verbose` to list all added/removed files and per-file sidecar details (default output shows only counts and changed files).
 
-A missing sidecar is reported as an observation, not an error: not every replacement requires one. With #3447 some `.interface` files will be generated at build time from HLSL, so "interface added" between two releases is expected for those shaders. This audits prebuilt release packages; it does not run shader translation or replace the translator A/B tooling.
+A missing sidecar is reported as an observation, not an error: not every replacement requires one. Pairing uses case-insensitive relative-path keys, but a pair is accepted only when exactly one `.dxil` and one `.interface` file share that key. Case-fold collisions (for example, `a.DXIL` and `A.dxil`) remain unpaired and are listed as missing/orphan sidecars; original paths are preserved in the report. With #3447 some `.interface` files will be generated at build time from HLSL, so "interface added" between two releases is expected for those shaders. This audits prebuilt release packages; it does not run shader translation or replace the translator A/B tooling.
 
 Run tests with:
 

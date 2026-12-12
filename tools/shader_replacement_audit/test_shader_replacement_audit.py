@@ -178,6 +178,31 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("removed.interface (4 bytes, sha256 ", output_verbose)
         self.assertIn("changed.dxil (old 3 bytes, sha256 ", output_verbose)
 
+    def test_cli_verbose_lists_added_and_removed_files(self):
+        old = self.root / "old"
+        new = self.root / "new"
+        old.mkdir()
+        new.mkdir()
+        self.write(old, "removed.dxil", b"old")
+        self.write(new, "added.dxil", b"new")
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(Path(audit.__file__).resolve()),
+                str(old),
+                str(new),
+                "--verbose",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("added.dxil", result.stdout)
+        self.assertIn("removed.dxil", result.stdout)
+
     def test_cli_rejects_missing_directory(self):
         result = subprocess.run(
             [
