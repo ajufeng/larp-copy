@@ -1025,6 +1025,36 @@ mod tests {
     }
 
     #[test]
+    fn explicit_shader_opt_127_disables_native_f16_even_when_host_native16_is_on() {
+        let mask_127 = crate::emit::parse_shader_opt(Some("127"));
+        assert_eq!(mask_127 & crate::emit::bitcode::opt::NATIVE_F16, 0);
+
+        let mask_with_f16 = crate::emit::parse_shader_opt(Some("1151"));
+        assert_eq!(
+            mask_with_f16 & crate::emit::bitcode::opt::NATIVE_F16,
+            crate::emit::bitcode::opt::NATIVE_F16
+        );
+
+        let words = [
+            vop2(0x32, 5, vgpr(1), 2),
+            vop1(0x00b, 0, vgpr(5)),
+        ];
+        let fallback_via_mask = with_host_native16(true, || {
+            crate::emit::with_shader_opt(mask_127, || build_cs(&words))
+        });
+        let fallback_via_host = with_host_native16(false, || {
+            crate::emit::with_shader_opt(mask_127, || build_cs(&words))
+        });
+        assert_eq!(sfi0_flags(&fallback_via_mask.dxil) & 0x4_0000, 0);
+        assert_eq!(fallback_via_mask.dxil, fallback_via_host.dxil);
+
+        let native = with_host_native16(true, || {
+            crate::emit::with_shader_opt(mask_with_f16, || build_cs(&words))
+        });
+        assert_ne!(sfi0_flags(&native.dxil) & 0x4_0000, 0);
+    }
+
+    #[test]
     fn disabled_host_native16_fallback_runs_and_matches_expected() {
         let math_words = scalar_math_words();
         let math = with_host_native16(false, || build_cs(&math_words));
