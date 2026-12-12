@@ -135,7 +135,7 @@
         "controls.note.save_failed": "已即時套用，但無法儲存 controls.ini（{0}）。",
         "controls.press_key": "[ 請按鍵... ]",
         "controls.profile.classic": "經典 PC（預設）",
-        "controls.profile.custom": "Custom",
+        "controls.profile.custom": "自訂",
         "controls.profile.label": "控制設定",
         "controls.profile.modern": "現代 PC",
         "controls.reset.label": "重設 / 預設",

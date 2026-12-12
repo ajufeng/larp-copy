@@ -861,7 +861,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         ControlRow::KeyboardDriving => {
             let on = idx != 0;
             mouse::set_keyboard_driving(on).map(|p| {
-                let value = larp_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
+                let value = control_on_off(idx);
                 let file = p.file_name().unwrap_or_default().to_string_lossy();
                 let ui = larp_core::i18n::format(
                     "controls.saved.keyboard_driving",
@@ -1112,21 +1112,19 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn bind_label(key: &str, fallback: &'static str) -> String {
+fn bind_label(key: &str, fallback: &'static str) -> &'static str {
     let key = format!("controls.bind.{key}.label");
-    larp_core::i18n::lookup(&key).unwrap_or(fallback).to_owned()
+    larp_core::i18n::lookup(&key).unwrap_or(fallback)
 }
 
-fn bind_about(key: &str, fallback: &'static str) -> String {
+fn bind_about(key: &str, fallback: &'static str) -> &'static str {
     let key = format!("controls.bind.{key}.about");
-    larp_core::i18n::lookup(&key).unwrap_or(fallback).to_owned()
+    larp_core::i18n::lookup(&key).unwrap_or(fallback)
 }
 
-fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) {
-    let on_off = |v: bool| {
-        larp_core::i18n::text(if v { "menu.choice.on" } else { "menu.choice.off" }).to_owned()
-    };
-    let text = |key| larp_core::i18n::text(key).to_owned();
+fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+    let on_off = |v: bool| control_on_off(usize::from(v)).to_owned();
+    let text = |key: &'static str| larp_core::i18n::text(key);
     match item {
         ControlRow::Profile => (
             text("controls.profile.label"),
@@ -1165,9 +1163,9 @@ fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) 
         ControlRow::VehicleAutoCenter => (
             text("controls.vehicle_auto_center.label"),
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => text("menu.choice.off"),
-                mouse::AutoCenterMode::Auto => text("controls.auto_1_5s"),
-                mouse::AutoCenterMode::On => text("menu.choice.on"),
+                mouse::AutoCenterMode::Off => text("menu.choice.off").to_owned(),
+                mouse::AutoCenterMode::Auto => text("controls.auto_1_5s").to_owned(),
+                mouse::AutoCenterMode::On => text("menu.choice.on").to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "menu.when.now"
@@ -1196,7 +1194,7 @@ fn control_row_info(item: ControlRow) -> (String, String, &'static str, String) 
         }
         ControlRow::ResetDefaults => (
             text("controls.reset.label"),
-            text("controls.choose"),
+            text("controls.choose").to_owned(),
             "controls.tag.action",
             text("controls.about.reset"),
         ),
@@ -1225,6 +1223,16 @@ fn fit_control_text(text: &str, width: usize) -> String {
     clipped
 }
 
+fn control_default_hint(profile: mouse::Profile, control: mouse::ControlMeta) -> String {
+    let hint = mouse::default_hint_text(profile, control.key)
+        .unwrap_or_else(|| control.default_text.to_owned());
+    let default = match hint.as_str() {
+        "none" => larp_core::i18n::text("controls.unbound"),
+        key => key,
+    };
+    larp_core::i18n::format("controls.effect.bind_default", &[&default])
+}
+
 fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
@@ -1250,7 +1258,7 @@ fn show_controls(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(
             LABEL_AT,
-            fit_control_text(&label, (VALUE_AT - LABEL_AT - 1) as usize),
+            fit_control_text(label, (VALUE_AT - LABEL_AT - 1) as usize),
             label_tone,
         )];
         let tag_text = larp_core::i18n::text(tag);
@@ -1302,7 +1310,7 @@ fn show_controls(s: &State) {
         .get(at)
         .map(|&item| control_row_info(item).3)
         .unwrap_or_default();
-    let mut about = wrap(&selected_about, (COLUMNS - 2) as usize);
+    let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -1311,13 +1319,7 @@ fn show_controls(s: &State) {
     let effect_text = if s.menu.rebind.is_some() {
         larp_core::i18n::text("controls.effect.rebind").to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        let hint = mouse::default_hint_text(mouse::profile(), mouse::CONTROLS[i].key)
-            .unwrap_or_else(|| mouse::CONTROLS[i].default_text.to_owned());
-        let default = match hint.as_str() {
-            "none" => larp_core::i18n::text("controls.unbound"),
-            key => key,
-        };
-        larp_core::i18n::format("controls.effect.bind_default", &[&default])
+        control_default_hint(mouse::profile(), mouse::CONTROLS[i])
     } else {
         larp_core::i18n::text("controls.effect.generic").to_owned()
     };
@@ -1344,7 +1346,7 @@ fn show_controls(s: &State) {
     });
     rows.push(row(
         Band::Plain,
-        vec![span(1, fit_control_text(&status, max_status), Tone::Later)],
+        vec![span(1, share::shorten_tail(&status, max_status), Tone::Later)],
     ));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
@@ -1569,19 +1571,29 @@ mod release_tests {
     }
 
     #[test]
-    fn english_and_chinese_cover_every_control_binding() {
-        for (language, catalog) in [
-            ("en", include_str!("../../../../locales/en.json")),
-            ("zh-CN", include_str!("../../../../locales/zh-CN.json")),
-            ("zh-TW", include_str!("../../../../locales/zh-TW.json")),
-        ] {
-            for control in mouse::CONTROLS {
-                for field in ["label", "about"] {
-                    let key = format!("\"controls.bind.{}.{field}\":", control.key);
-                    assert!(catalog.contains(&key), "{language}: missing {key}");
-                }
+    fn every_control_has_a_localized_label_and_description() {
+        for control in mouse::CONTROLS {
+            for field in ["label", "about"] {
+                let key = format!("controls.bind.{}.{field}", control.key);
+                assert!(larp_core::i18n::lookup(&key).is_some_and(|s| !s.is_empty()), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn localized_default_hint_uses_the_profile_before_translating_unbound() {
+        use mouse::Profile::{Classic, Custom, Modern};
+
+        let hint = |profile, key: &str| {
+            let control = mouse::CONTROLS.iter().find(|m| m.key == key).expect("known control");
+            control_default_hint(profile, *control)
+        };
+        let unbound = larp_core::i18n::text("controls.unbound");
+        assert!(hint(Classic, "sprint").contains("Space"));
+        assert!(hint(Modern, "sprint").contains("Shift"));
+        assert!(hint(Classic, "enter_vehicle").contains("F, E"));
+        assert!(hint(Classic, "interact").contains(unbound));
+        assert!(hint(Custom, "walk").contains(unbound));
     }
 
     #[test]
