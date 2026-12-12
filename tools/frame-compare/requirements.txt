@@ -1,0 +1,2 @@
+# Pinned runtime and test dependency for compare_frames.py
+Pillow==12.1.1

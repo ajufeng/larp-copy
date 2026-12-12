@@ -1,12 +1,14 @@
 # Compare captured frames
 
-Use Python 3.10+ with Pillow installed. Give two directories of PNGs and an
-output directory to create. Keep captures and results outside the source tree.
+Use Python 3.10+ and install the pinned dependency from the repository root:
 
 ```sh
+python -m pip install -r tools/frame-compare/requirements.txt
 python tools/frame-compare/compare_frames.py /outside/baseline /outside/candidate /outside/comparison
 python -B -m unittest discover -s tools/frame-compare
 ```
+
+Keep captures and results outside the source tree.
 
 Match the scene, camera, resolution, and rendering configuration before
 recording. The tool pairs PNGs by relative filename. Choose matching views
