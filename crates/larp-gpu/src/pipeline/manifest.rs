@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -85,6 +85,11 @@ const RUNTIME_ONLY: [&str; 36] = [
     // pipeline's description, so live A/B of either keeps the manifest.
     "LARP_DSP_REVERB",
     "LARP_SUBRENDER_WORKERS",
+    // The recording threads' priority (`larp-gpu` `list`): raising them
+    // changes when lists are recorded, never what a pipeline's description
+    // is, so an `=ab` A/B run keeps the manifest (and its A/B segments
+    // really do alternate instead of invalidating it).
+    "LARP_OPT_RECORD_PRIORITY",
     // The input mapping and button prompts, and the mouse and driving knobs
     // with them: the play launchers set different values of the first four
     // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
@@ -472,7 +477,7 @@ struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
     /// Digest of `larp-shader` translator/data sources, `PIPELINE_SOURCES`,
-    /// `Cargo.lock`, the package version, and the `rustc` version.
+    /// dependency records in `Cargo.lock` and the `rustc` version.
     sources: [u8; 32],
     /// The build's configuration (`LARP_BUILD_CONFIG`, from `build.rs`): the
     /// active features, target and target features, profile, opt-level and a
@@ -657,7 +662,6 @@ fn source_digest() -> &'static [u8; 32] {
     static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
     DIGEST.get_or_init(|| {
         source_digest_from(
-
             env!("LARP_RUSTC_VERSION"),
             include_str!("../../../../Cargo.lock"),
             larp_shader::manifest_sources(),
@@ -854,6 +858,9 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_OPT_RECORD_PRIORITY", "1"),
+            ("LARP_OPT_RECORD_PRIORITY", "ab"),
+            ("LARP_OPT_RECORD_PRIORITY", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1331,7 +1338,6 @@ mod tests {
     fn source_digest_boundary_preserves_unrelated_rebuilds_and_invalidates_included_inputs() {
         // (a) `source_digest()` hashes the exact live build inputs through `source_digest_from`.
         let live_digest = source_digest_from(
-
             env!("LARP_RUSTC_VERSION"),
             include_str!("../../../../Cargo.lock"),
             larp_shader::manifest_sources(),
