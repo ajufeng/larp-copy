@@ -67,10 +67,15 @@ pub(crate) use plan::note;
 /// [`TABLE`] and every check passes; non-listed programs return `None` before
 /// entering [`plan`].
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
-    if !listed(super::by_hash::hash(c)) {
+    substituted_hashed(super::by_hash::hash(c), native, p)
+}
+
+/// [`substituted`] for a container whose [`super::by_hash::hash`] is `hash`.
+pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+    if !listed(hash) {
         return None;
     }
-    plan::substituted(c, native, p)
+    plan::substituted(hash, native, p)
 }
 
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
