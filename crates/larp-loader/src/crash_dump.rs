@@ -23,7 +23,7 @@
 //! exception's thread is the one that faulted. It is written as `….dmp.part` and named `….dmp` only once it is whole,
 //! so a process ended while writing (the title's watchdog, during a long
 //! `full` dump) leaves no cut-off file that looks like a dump. The newest
-//! [`KEEP`] dumps are kept; older ones, and leftover parts, are deleted.
+//! [`KEEP`] completed dumps are kept. Interrupted writes can leave parts behind.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -324,7 +324,7 @@ unsafe fn write_to(
 }
 
 /// Deletes all but the newest `keep` of our dumps in `folder` (by name,
-/// which starts with the time), and the parts of dumps never finished.
+/// which starts with the time). Another process may still be writing a part.
 fn prune(folder: &Path, keep: usize) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut dumps: Vec<(u64, PathBuf)> = entries
@@ -332,13 +332,9 @@ fn prune(folder: &Path, keep: usize) {
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let stem = name.strip_prefix(PREFIX)?;
-            let (time, pid) = stem.strip_suffix(PART).unwrap_or(stem).strip_suffix(".dmp")?.split_once('-')?;
+            let (time, pid) = stem.strip_suffix(".dmp")?.split_once('-')?;
             let time = time.parse::<u64>().ok()?;
             pid.parse::<u32>().ok()?;
-            if name.ends_with(PART) {
-                let _ = std::fs::remove_file(e.path());
-                return None;
-            }
             Some((time, e.path()))
         })
         .collect();
@@ -440,9 +436,12 @@ mod tests {
         let _guard = DUMP_LOCK.lock().unwrap();
         let dir = folder("bounded");
         let worker = Worker::start(dir.clone(), Kind::Small).unwrap();
+        // The worker must publish its result before signaling done.
+        let gate = worker.result.lock().unwrap();
         // SAFETY: no exception pointers.
         let waited = unsafe { worker.dump(GetCurrentThreadId(), std::ptr::null(), 0) };
         assert!(waited.unwrap_err().contains("not written within 0 s"));
+        drop(gate);
         assert!(worker.done.wait(60_000));
         let names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -453,6 +452,33 @@ mod tests {
     }
 
     #[test]
+    fn prune_preserves_live_writer_part() {
+        const PARENT: &str = "DUMP_TEST_PARENT_PID";
+        if let Ok(pid) = std::env::var(PARENT) {
+            let pid = pid.parse::<u32>().unwrap();
+            prune(&std::env::temp_dir().join(format!("larp-dump-test-active-{pid}")), 0);
+            return;
+        }
+
+        let dir = folder("active");
+        let pid = std::process::id();
+        let part = dir.join(format!("{PREFIX}10-{pid}.dmp{PART}"));
+        let writer = std::fs::File::create(&part).unwrap();
+        let old = dir.join(format!("{PREFIX}5-{pid}.dmp"));
+        std::fs::write(&old, b"x").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash_dump::tests::prune_preserves_live_writer_part"])
+            .env(PARENT, pid.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!old.exists(), "child did not prune the completed dump");
+        drop(writer);
+        std::fs::rename(part, dir.join(format!("{PREFIX}10-{pid}.dmp"))).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn keeps_the_newest() {
         let dir = folder("prune");
         for t in [10, 30, 20, 40] {
@@ -460,7 +486,6 @@ mod tests {
         }
         std::fs::write(dir.join("other.dmp"), b"x").unwrap();
         std::fs::write(dir.join("crash-notes.part"), b"x").unwrap();
-        std::fs::write(dir.join(format!("{PREFIX}50-1.dmp{PART}")), b"x").unwrap();
         prune(&dir, 2);
         let mut left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
