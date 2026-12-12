@@ -1016,6 +1016,16 @@ impl State {
         None
     }
 
+    /// Reset frame-report state whenever DLSS-G is known to be off. In
+    /// particular, a rearm can successfully turn FG off and then fail to turn
+    /// it back on; that path must not leave a stale generated-frame multiplier.
+    fn reset_metrics_if_off(&self, frame_multiplier: &AtomicU32, quiet: &AtomicU32) {
+        if !self.on {
+            frame_multiplier.store(1, Relaxed);
+            quiet.store(0, Relaxed);
+        }
+    }
+
     /// Before `ResizeBuffers`: DLSS-G off through `try_off`. If Streamline
     /// refuses, keep FG marked on with a rearm pending so the next eligible
     /// frame cycles off/on cleanly.
@@ -1253,9 +1263,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         unsafe { set_options(&viewport, &options) }
     };
     let Some(became_on) = state.transition(on, wanted, try_set) else {
-        if !state.on {
-            QUIET.store(0, Relaxed);
-        }
+        state.reset_metrics_if_off(&FG_PER, &QUIET);
         return;
     };
     if became_on {
@@ -1269,9 +1277,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
         }
     }
-    if !state.on {
-        FG_PER.store(1, Relaxed);
-    }
+    state.reset_metrics_if_off(&FG_PER, &QUIET);
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -1791,6 +1797,31 @@ mod tests {
         assert_eq!(calls, vec![(false, 0), (true, 1)]);
         assert!(state.on && !state.rearm_pending);
         assert_eq!(state.generated, 1);
+    }
+
+    #[test]
+    fn failed_rearm_enable_resets_reported_metrics_after_off_succeeded() {
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            rearm_pending: true,
+            ..Default::default()
+        };
+        let frame_multiplier = AtomicU32::new(3);
+        let quiet = AtomicU32::new(17);
+
+        // OFF succeeds, but ON fails. The generator is now off even though
+        // transition returns None, so the off-metrics helper must clear stale report metrics.
+        let result = state.transition(true, 1, |enable, _| {
+            if enable { -1 } else { abi::RESULT_OK }
+        });
+        assert_eq!(result, None);
+        assert!(!state.on);
+        state.reset_metrics_if_off(&frame_multiplier, &quiet);
+        assert_eq!(frame_multiplier.load(Relaxed), 1);
+        assert_eq!(quiet.load(Relaxed), 0);
     }
 
     #[test]
