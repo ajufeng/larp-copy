@@ -144,5 +144,57 @@ class MemoryCorrelationTests(unittest.TestCase):
 
 
 
+class PdhMetricMatchingTests(unittest.TestCase):
+    def _write_pdh(self, directory, header, row):
+        path = Path(directory) / "perfmon.csv"
+        path.write_text(header + row, encoding="utf-8")
+        return path
+
+    def test_pdh_percent_committed_is_not_commit_used_and_available_mb_is_converted(
+        self,
+    ):
+        header = (
+            '"(PDH-CSV 4.0) (UTC)(0)",'
+            '"\\\\PC\\Memory\\Commit Limit",'
+            '"\\\\PC\\Memory\\Available MBytes",'
+            '"\\\\PC\\Memory\\% Committed Bytes In Use"\n'
+        )
+        row = '"12/11/2026 10:49:02.059","1073741824","410","50"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            samples = MODULE.load_memory_samples(self._write_pdh(directory, header, row))
+
+        self.assertIsNone(samples[0].get("commit_used_bytes"))
+        self.assertIsNone(samples[0]["commit_headroom_bytes"])
+        self.assertEqual(samples[0]["physical_available_bytes"], 410 * 1024 * 1024)
+
+    def test_multiple_process_instances_are_rejected_instead_of_silently_choosing_one(
+        self,
+    ):
+        header = (
+            '"(PDH-CSV 4.0) (UTC)(0)",'
+            '"\\\\PC\\Process(larp)\\Private Bytes",'
+            '"\\\\PC\\Process(other)\\Private Bytes"\n'
+        )
+        row = '"12/11/2026 10:49:02.059","1048576","2097152"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_pdh(directory, header, row)
+            with self.assertRaisesRegex(
+                ValueError, "multiple CSV columns match process_private_bytes"
+            ):
+                MODULE.load_memory_samples(path)
+
+    def test_localized_pdh_counters_fail_with_a_language_independent_collection_hint(self):
+        header = (
+            '"(PDH-CSV 4.0) (Mitteleuropäische Zeit)(-60)",'
+            '"\\\\PC\\Arbeitsspeicher\\Zusagegrenze",'
+            '"\\\\PC\\Arbeitsspeicher\\Verfügbare MB"\n'
+        )
+        row = '"12/11/2026 10:49:02.059","44766248960","410"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_pdh(directory, header, row)
+            with self.assertRaisesRegex(ValueError, "use sample_memory.py"):
+                MODULE.load_memory_samples(path)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Correlate timestamped LARP log events with Windows memory-counter samples.
 
-Accepts the UTC CSV emitted by sample_memory.py or a PerfMon CSV with an
-ISO-8601 timestamp column. Naive local timestamps require an explicit offset.
+Accepts the UTC CSV emitted by sample_memory.py or an English-counter PerfMon CSV.
+PDH timestamps use the header's timezone bias; other naive timestamps require an explicit offset.
 Only timestamped diagnostic log lines are included by default.
 """
 
@@ -62,6 +62,12 @@ def _normalize_column(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.casefold())
 
 
+def _counter_leaf(value: str) -> str:
+    """Normalize the terminal counter name, ignoring machine and instance path."""
+    return _normalize_column(value.rsplit("\\", 1)[-1])
+
+
+
 def parse_timezone_offset(value: str | None) -> timezone | None:
     """Parse an explicit ±HH:MM offset for CSV timestamps without a zone."""
     if value is None:
@@ -108,32 +114,28 @@ def parse_timestamp(value: str, assume_timezone: timezone | None = None) -> date
 
 def _metric_columns(fieldnames: list[str]) -> dict[str, str]:
     normalized = {name: _normalize_column(name) for name in fieldnames}
+    counter_names = {name: _counter_leaf(name) for name in fieldnames}
     found: dict[str, str] = {}
     for metric, aliases in METRIC_ALIASES.items():
-        normalized_aliases = tuple(_normalize_column(alias) for alias in aliases)
-        # Prefer exact schema names, then a counter path containing the alias.
-        for alias in normalized_aliases:
-            match = next((name for name, key in normalized.items() if key == alias), None)
-            if match is not None:
-                found[metric] = match
-                break
-        if metric not in found:
-            for alias in normalized_aliases:
-                match = next(
-                    (
-                        name
-                        for name, key in normalized.items()
-                        if alias in key
-                        and not (
-                            metric == "process_working_set_bytes"
-                            and key.endswith("workingsetprivate")
-                        )
-                    ),
-                    None,
-                )
-                if match is not None:
-                    found[metric] = match
-                    break
+        normalized_aliases = {_normalize_column(alias) for alias in aliases}
+        matches = [
+            name
+            for name in fieldnames
+            if normalized[name] in normalized_aliases
+            or counter_names[name] in normalized_aliases
+            or (
+                metric == "pagefile_usage_percent"
+                and counter_names[name] == "usage"
+                and "pagingfile" in normalized[name]
+            )
+        ]
+        if len(matches) > 1:
+            raise ValueError(
+                f"multiple CSV columns match {metric}: {', '.join(matches)}; "
+                "include only one process instance per counter"
+            )
+        if matches:
+            found[metric] = matches[0]
     return found
 
 
@@ -188,8 +190,13 @@ def load_memory_samples(
 
     metric_columns = _metric_columns(fieldnames)
     if not metric_columns:
+        if pdh:
+            raise ValueError(
+                "PDH CSV has no recognized English memory counters; "
+                "use sample_memory.py for language-independent capture"
+            )
         raise ValueError("memory CSV has no recognized memory counters")
-    normalized_names = {name: _normalize_column(name) for name in fieldnames}
+    counter_names = {name: _counter_leaf(name) for name in fieldnames}
     samples: list[dict] = []
     for line_number, (raw_timestamp, row, zone) in enumerate(records, start=2):
         if not raw_timestamp:
@@ -207,7 +214,7 @@ def load_memory_samples(
             if value is not None and not math.isfinite(value):
                 value = None
             if metric == "physical_available_bytes" and value is not None:
-                if normalized_names[column] == "availablembytes":
+                if counter_names[column] == "availablembytes":
                     value *= 1024 * 1024
             sample[metric] = value
         used, limit = sample.get("commit_used_bytes"), sample.get("commit_limit_bytes")
