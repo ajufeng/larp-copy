@@ -119,8 +119,13 @@ def compare(
                 f"expected at least {MIN_SAMPLE_COVERAGE:.0%})."
             )
 
-    if left_samples > 0 and right_samples > 0 and (
-        max(left_coverage, right_coverage) / min(left_coverage, right_coverage) > 1.10
+    if (
+        left_samples > 0
+        and right_samples > 0
+        and (
+            max(left_coverage, right_coverage) / min(left_coverage, right_coverage)
+            > 1.10
+        )
     ):
         warnings.append(
             "Sample coverage differs by more than 10% relative to duration and interval; "

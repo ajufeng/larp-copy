@@ -95,6 +95,7 @@ class CompareMemoryTests(unittest.TestCase):
         self.assertTrue(
             any("After" in warning and "90%" in warning for warning in warnings)
         )
+
     def test_sample_coverage_warns_when_capture_is_incomplete(self):
         before = summary({}, duration=300, interval=1000)
         after = summary({}, duration=315, interval=1000)
