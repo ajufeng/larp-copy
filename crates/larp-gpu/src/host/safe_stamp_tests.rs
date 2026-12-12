@@ -361,7 +361,7 @@ mod mock_host {
     use std::ffi::c_void;
     use std::mem::{ManuallyDrop, offset_of, size_of};
     use std::ops::Deref;
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
@@ -384,6 +384,7 @@ mod mock_host {
         target_list: usize,
         entered: (Mutex<bool>, Condvar),
         release: (Mutex<bool>, Condvar),
+        timed_out: AtomicBool,
     }
 
     impl ExecutePause {
@@ -392,21 +393,27 @@ mod mock_host {
                 target_list,
                 entered: (Mutex::new(false), Condvar::new()),
                 release: (Mutex::new(false), Condvar::new()),
+                timed_out: AtomicBool::new(false),
             })
         }
 
-        fn wait_flag((lock, cv): &(Mutex<bool>, Condvar), what: &str) {
+        fn wait_flag((lock, cv): &(Mutex<bool>, Condvar), deadline: Instant) -> bool {
             let mut flag = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = Instant::now() + Duration::from_secs(2);
             while !*flag {
                 let left = deadline.saturating_duration_since(Instant::now());
-                assert!(!left.is_zero(), "timed out waiting for {what}");
+                if left.is_zero() {
+                    return false;
+                }
                 flag = cv.wait_timeout(flag, left).unwrap_or_else(|e| e.into_inner()).0;
             }
+            true
         }
 
         pub(super) fn wait_entered(&self) {
-            Self::wait_flag(&self.entered, "ExecuteCommandLists entry");
+            assert!(
+                Self::wait_flag(&self.entered, Instant::now() + Duration::from_secs(2)),
+                "timed out waiting for ExecuteCommandLists entry"
+            );
         }
 
         pub(super) fn allow_proceed(&self) {
@@ -414,11 +421,33 @@ mod mock_host {
             self.release.1.notify_all();
         }
 
-        fn block_until_released(&self) {
+        fn block_until_released(&self, deadline: Instant) {
             *self.entered.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
             self.entered.1.notify_all();
-            Self::wait_flag(&self.release, "ExecutePause release");
+            // The COM callback must return normally even if the observer stalls.
+            if !Self::wait_flag(&self.release, deadline) {
+                self.timed_out.store(true, Ordering::Relaxed);
+            }
         }
+
+        pub(super) fn assert_released(&self) {
+            assert!(
+                !self.timed_out.load(Ordering::Relaxed),
+                "timed out waiting for ExecutePause release"
+            );
+        }
+    }
+
+    #[test]
+    fn execute_pause_records_expired_wait_and_accepts_release() {
+        let expired = ExecutePause::new(0);
+        expired.block_until_released(Instant::now());
+        assert!(expired.timed_out.load(Ordering::Relaxed));
+
+        let released = ExecutePause::new(0);
+        released.allow_proceed();
+        released.block_until_released(Instant::now() + Duration::from_secs(2));
+        released.assert_released();
     }
 
     #[derive(Default)]
@@ -571,7 +600,7 @@ mod mock_host {
             s.pause.as_ref().filter(|p| lists.contains(&p.target_list)).cloned()
         };
         if let Some(pause) = pause {
-            pause.block_until_released();
+            pause.block_until_released(Instant::now() + Duration::from_secs(2));
         }
     }
 
@@ -726,6 +755,7 @@ mod mock_host {
                 ],
                 submitted: Mutex::new([0; 2]),
                 graphics_queue_lock: Mutex::new(()),
+                graphics_queues: Err("mock has no Vulkan queue information".into()),
                 signalled: [const { AtomicU64::new(0) }; 2],
                 waited: Mutex::new([0; 2]),
                 ordered: [const { AtomicU64::new(0) }; 2],
@@ -844,10 +874,11 @@ fn run_own_serializes_with_submit_under_submitted_lock_and_orders_retire() {
         let released = deferred.load(Ordering::SeqCst);
         let count = host.graphics_state.lock().unwrap_or_else(|e| e.into_inner()).ops.len();
         pause.allow_proceed();
-        assert_eq!(contention.unwrap(), (true, true));
-        assert_eq!((started, released, count), (10, false, 1));
         run_own_handle.join().expect("run_own thread").expect("run_own succeeds");
         submit_handle.join().expect("submit thread");
+        pause.assert_released();
+        assert_eq!(contention.unwrap(), (true, true));
+        assert_eq!((started, released, count), (10, false, 1));
     });
 
     assert_window_idle();
@@ -972,6 +1003,7 @@ fn run_own_waits_for_submitted_and_retire_gate_and_defers_behind_late_submit() {
         assert!(!deferred_behind_late.load(Ordering::SeqCst));
         pause.allow_proceed();
         handle.join().expect("run_own thread").expect("run_own succeeds");
+        pause.assert_released();
     });
     host.set_pause(None);
     bury(21);
@@ -1031,7 +1063,9 @@ fn run_own_signal_failure_and_cast_failure_guard_safety() {
             assert_eq!(registering_count(), 1);
             retire(FlagOnDrop(Arc::clone(&deferred)));
             pause.allow_proceed();
-            handle.join().expect("run_own thread")
+            let result = handle.join().expect("run_own thread");
+            pause.assert_released();
+            result
         });
         res.unwrap();
         assert_eq!(host.run_own_fence.load(Ordering::Acquire), 0);
@@ -1122,6 +1156,7 @@ fn run_own_followed_by_late_compute_submit_defers_finish_and_bury_until_graphics
         retire(FlagOnDrop(Arc::clone(&deferred)));
         pause.allow_proceed();
         handle.join().expect("run_own thread").expect("run_own succeeds");
+        pause.assert_released();
     });
     host.set_pause(None);
     assert_window_idle();
