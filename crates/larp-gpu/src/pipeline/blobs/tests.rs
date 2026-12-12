@@ -560,6 +560,22 @@ fn parallel_writes_across_buckets_and_same_key_never_corrupt() {
 }
 
 #[test]
+fn raw_blob_bytes_handles_null_empty_oversize_and_valid_slices() {
+    let payload = b"vkd3d-cached-pso";
+    // SAFETY: null, zero and oversize inputs return `&[]` without dereferencing `ptr`; the
+    // last call reads `payload`, a static of `payload.len()` bytes.
+    unsafe {
+        assert!(raw_blob_bytes(std::ptr::null(), 0).is_empty());
+        assert!(raw_blob_bytes(std::ptr::null(), 64).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), 0).is_empty());
+        assert!(raw_blob_bytes(payload.as_ptr(), usize::MAX).is_empty());
+        // The first length over the bound: the bound is `isize::MAX`, not anything above it.
+        assert!(raw_blob_bytes(payload.as_ptr(), isize::MAX as usize + 1).is_empty());
+        assert_eq!(raw_blob_bytes(payload.as_ptr(), payload.len()), payload);
+    }
+}
+
+#[test]
 fn dir_cache_recovers_after_external_bucket_removal() {
     let scratch = Scratch::new();
     let root = scratch.0.join("blobs-dir-recovery");
@@ -664,6 +680,20 @@ fn failed_rename_removes_temp_file() {
             "leftover temp file after failed write: {path:?}"
         );
     }
+}
+
+#[test]
+fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
+    assert_eq!(vkd3d_app_cache_config(true, true, false, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, false, "no_descriptor_heap"), None);
+    assert_eq!(vkd3d_app_cache_config(false, true, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, false, true, ""), None);
+    assert_eq!(vkd3d_app_cache_config(true, true, true, ""), Some(APP_CACHE.to_owned()));
+    assert_eq!(
+        vkd3d_app_cache_config(true, true, true, "no_descriptor_heap"),
+        Some(format!("no_descriptor_heap,{APP_CACHE}"))
+    );
+    assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
 }
 
 /// The only user of [`in_play`] among the tests, so no other test writes
@@ -807,4 +837,22 @@ fn benchmark_parallel_blob_drain() {
         (total.saturating_sub(enqueue)).as_secs_f64() * 1000.0,
         queue_peak(),
     );
+    }
+}
+
+#[test]
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }
