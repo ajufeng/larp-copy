@@ -1971,13 +1971,23 @@ fn reaper_try_enqueue(
     entries: usize,
     bytes: usize,
 ) -> EnqueueResult {
+    let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    reaper_try_enqueue_locked(tx, &mut pending, items, entries, bytes)
+}
+
+fn reaper_try_enqueue_locked(
+    tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
+    pending: &mut std::collections::VecDeque<(u64, std::time::Instant)>,
+    items: Vec<ReleaseEntry>,
+    entries: usize,
+    bytes: usize,
+) -> EnqueueResult {
     if items.is_empty() {
         return EnqueueResult::Queued;
     }
     if entries > REAPER_ENTRY_BUDGET || bytes > REAPER_BYTE_BUDGET {
         return EnqueueResult::OverBudget(items);
     }
-    let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
     let cur_entries = REAPER_ENTRIES.load(Ordering::Acquire);
     let cur_bytes = REAPER_BYTES.load(Ordering::Acquire);
     let Some(next_entries) = cur_entries.checked_add(entries) else {
@@ -2202,30 +2212,36 @@ fn bury_release_with(
     release_done
 }
 
-/// Immediately offloads an already-settled release-only batch to `larp-reaper`
-/// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
+/// Offload the fitting prefix of a settled batch and drop the rest inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
-    if crate::perf_flags::opt_release_held()
-        && let Some(tx) = reaper_tx()
-    {
-        let (entries, charged_bytes) = reaper_entry_charge(object.len(), bytes);
-        if entries <= REAPER_ENTRY_BUDGET && charged_bytes <= REAPER_BYTE_BUDGET {
-            let entry = ReleaseEntry {
-                at: 0,
-                entries,
-                bytes,
-                object: Box::new(object),
-            };
-            match reaper_try_enqueue(tx, vec![entry], entries, charged_bytes) {
-                EnqueueResult::Queued => return,
-                EnqueueResult::OverBudget(mut v) | EnqueueResult::ChannelRejected(mut v) => {
-                    drop(v.pop());
-                    return;
-                }
-            }
-        }
+    if object.is_empty() || !crate::perf_flags::opt_release_held() {
+        return;
     }
-    drop(object);
+    let Some(tx) = reaper_tx() else { return };
+    let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+    let free_entries = REAPER_ENTRY_BUDGET.saturating_sub(REAPER_ENTRIES.load(Ordering::Acquire));
+    let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(REAPER_BYTES.load(Ordering::Acquire));
+    // A nonzero size describes the whole vector. Keep that full charge even
+    // for a prefix, since we cannot infer the distribution of backing sizes.
+    let unit = if bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
+    let entries = object.len().min(free_entries).min(free_bytes / unit);
+    if entries == 0 || bytes > free_bytes {
+        return;
+    }
+    let (_, charged_bytes) = reaper_entry_charge(entries, bytes);
+    // Move only the bounded prefix, never copy or shift a large excess tail.
+    let mut excess;
+    let prefix = if entries == object.len() {
+        object
+    } else {
+        excess = object.into_iter();
+        excess.by_ref().take(entries).collect()
+    };
+    let entry = ReleaseEntry { at: 0, entries, bytes, object: Box::new(prefix) };
+    let result = reaper_try_enqueue_locked(tx, &mut pending, vec![entry], entries, charged_bytes);
+    drop(pending);
+    // Channel rejection and excess items must run destructors outside the lock.
+    drop(result);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -19204,6 +19220,44 @@ mod execute_own_retirement_tests {
         assert_eq!(retired_waiting(), 0);
         assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
         assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+    }
+
+    #[test]
+    fn reaper_immediate_burst_queues_only_the_fitting_prefix() {
+        let _state = StateGuard::enter(480, 480);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(0, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        // One in flight and 32 queued leave room for 31 of the next 32.
+        let first = Arc::new(AtomicUsize::new(0));
+        reap_now(0, (0..32).map(|_| CountDrop(first.clone())).collect());
+        let prefix = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicUsize::new(0));
+        let mut burst: Vec<_> = (0..31).map(|_| CountDrop(prefix.clone())).collect();
+        burst.push(CountDrop(last.clone()));
+        reap_now(0, burst);
+        let stats = reaper_stats();
+        let inline = (
+            first.load(Ordering::SeqCst),
+            prefix.load(Ordering::SeqCst),
+            last.load(Ordering::SeqCst),
+        );
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(inline, (0, 0, 1));
+        assert_eq!(stats.queued_entries, 64);
+        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
+        assert_eq!(first.load(Ordering::SeqCst), 32);
+        assert_eq!(prefix.load(Ordering::SeqCst), 31);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+        assert_eq!(reaper_stats().accounted_bytes, 0);
     }
 
     #[test]
