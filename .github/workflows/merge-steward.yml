@@ -1,0 +1,169 @@
+name: Merge Steward
+
+# Moves approved pull requests into main's merge queue, so an approval is not
+# left waiting for someone to press the button. Every 30 minutes, for each open,
+# non-draft PR into main whose review decision is APPROVED:
+#
+# 1. CI held for approval ("Approve and run", fork PRs) is approved, but only on
+#    the head commit that a reviewer with write access approved.
+# 2. A PR whose head commit has no CI run at all is closed and reopened once,
+#    which starts CI (pull_request "reopened").
+# 3. A PR whose merge state is CLEAN (approved, code owner, checks green,
+#    threads resolved) is added to the merge queue.
+#
+# It never approves a review, never bypasses a rule, and leaves alone any PR that
+# changes .github/ (those stay with a person). Merging is still done by the
+# queue, with the queue's own CI.
+#
+# Needs a GitHub App installed on the repo (workflow runs and merge-queue entries
+# made with GITHUB_TOKEN do not start other workflows, so CI would never run):
+#   repository permissions: Actions read/write, Contents read/write,
+#   Pull requests read/write, Metadata read.
+#   secrets: MERGE_STEWARD_APP_ID, MERGE_STEWARD_PRIVATE_KEY
+# Without them the job only reports what it would do.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only report what would be done'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-steward
+  cancel-in-progress: false
+
+jobs:
+  steward:
+    if: github.repository == 'larpcity/larp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check for the steward app
+        id: cfg
+        env:
+          APP_ID: ${{ secrets.MERGE_STEWARD_APP_ID }}
+        run: |
+          if [ -n "$APP_ID" ]; then echo "has_app=true" >> "$GITHUB_OUTPUT"; else echo "has_app=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Get an app token
+        id: app
+        if: steps.cfg.outputs.has_app == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.MERGE_STEWARD_APP_ID }}
+          private-key: ${{ secrets.MERGE_STEWARD_PRIVATE_KEY }}
+
+      - name: Steward approved pull requests
+        uses: actions/github-script@v7
+        env:
+          DRY_RUN: ${{ steps.cfg.outputs.has_app != 'true' || inputs.dry_run == true }}
+          # Per run, so a backlog cannot fill the runners the merge queue needs.
+          MAX_CI_STARTS: '6'
+        with:
+          github-token: ${{ steps.app.outputs.token || github.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const dry = process.env.DRY_RUN === 'true';
+            const maxStarts = Number(process.env.MAX_CI_STARTS) || 6;
+            let starts = 0;
+            const log = [];
+            const note = (n, msg) => { log.push(`| #${n} | ${msg} |`); core.info(`#${n}: ${msg}`); };
+
+            const query = `query($owner:String!,$repo:String!,$after:String){
+              repository(owner:$owner,name:$repo){
+                pullRequests(states:OPEN,baseRefName:"main",first:50,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
+                  pageInfo{hasNextPage endCursor}
+                  nodes{
+                    id number isDraft reviewDecision mergeStateStatus isInMergeQueue headRefOid updatedAt
+                    files(first:100){totalCount nodes{path}}
+                    latestOpinionatedReviews(first:30){nodes{state authorCanPushToRepository commit{oid}}}
+                  }
+                }
+              }
+            }`;
+            const prs = [];
+            let after = null;
+            do {
+              const r = await github.graphql(query, { owner, repo, after });
+              const page = r.repository.pullRequests;
+              prs.push(...page.nodes);
+              after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+            } while (after);
+
+            const approved = prs.filter(p => !p.isDraft && p.reviewDecision === 'APPROVED');
+            core.info(`${prs.length} open PRs into main, ${approved.length} approved.`);
+
+            for (const p of approved) {
+              const n = p.number;
+              if (p.isInMergeQueue) continue;
+              if (p.mergeStateStatus === 'DIRTY') { note(n, 'conflicts with main: needs a rebase'); continue; }
+              const files = p.files.nodes.map(f => f.path);
+              if (p.files.totalCount > files.length || files.some(f => f.startsWith('.github/'))) {
+                note(n, 'changes .github/ (or too many files to check): left for a person');
+                continue;
+              }
+              // An approval from someone with write access, on the commit being tested.
+              const headApproved = p.latestOpinionatedReviews.nodes.some(r =>
+                r.state === 'APPROVED' && r.authorCanPushToRepository && r.commit && r.commit.oid === p.headRefOid);
+              if (!headApproved) { note(n, 'no write-access approval on the head commit'); continue; }
+
+              if (p.mergeStateStatus === 'CLEAN') {
+                if (!dry) {
+                  try {
+                    await github.graphql(`mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position}}}`, { id: p.id });
+                  } catch (e) { note(n, `could not queue: ${e.message}`); continue; }
+                }
+                note(n, dry ? 'would queue' : 'queued');
+                continue;
+              }
+
+              // Not clean: see whether CI ran on the head commit.
+              const { data } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, head_sha: p.headRefOid, per_page: 50 });
+              const runs = data.workflow_runs;
+              const held = runs.filter(r => r.conclusion === 'action_required');
+              if (held.length) {
+                if (starts >= maxStarts) { note(n, 'CI held for approval: next run'); continue; }
+                for (const r of held) {
+                  if (!dry) {
+                    try { await github.rest.actions.approveWorkflowRun({ owner, repo, run_id: r.id }); }
+                    catch (e) { note(n, `could not approve run ${r.id}: ${e.message}`); continue; }
+                  }
+                  note(n, `${dry ? 'would approve' : 'approved'} held run ${r.name} (${r.id})`);
+                }
+                starts++;
+                continue;
+              }
+              if (!runs.length) {
+                // Once per head: the reopen itself starts a run, so the next pass sees it.
+                const quietHours = (Date.now() - Date.parse(p.updatedAt)) / 36e5;
+                if (quietHours < 1) { note(n, 'no CI run yet: waiting'); continue; }
+                if (starts >= maxStarts) { note(n, 'no CI run: next run'); continue; }
+                if (!dry) {
+                  try {
+                    await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'closed' });
+                    await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'open' });
+                  } catch (e) { note(n, `could not reopen to start CI: ${e.message}`); continue; }
+                }
+                note(n, dry ? 'would close and reopen to start CI' : 'closed and reopened to start CI');
+                starts++;
+                continue;
+              }
+              const failing = runs.filter(r => ['failure', 'startup_failure', 'timed_out'].includes(r.conclusion));
+              if (failing.length && !runs.some(r => r.status !== 'completed')) {
+                note(n, `CI failed (${failing.map(r => r.name).join(', ')}): needs the author`);
+                continue;
+              }
+              note(n, `blocked (${p.mergeStateStatus}): CI running or another rule pending`);
+            }
+
+            await core.summary
+              .addHeading(`Merge Steward${dry ? ' (dry run)' : ''}`)
+              .addRaw(`${approved.length} approved PRs into main.\n\n| PR | Action |\n|---|---|\n${log.join('\n') || '| - | nothing to do |'}\n`)
+              .write();
