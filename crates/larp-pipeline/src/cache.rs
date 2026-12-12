@@ -45,8 +45,7 @@ enum WriteJob {
     Flush(SyncSender<()>),
 }
 
-
-const PENDING_BYTES: usize = 64 << 20;
+const PENDING_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Default)]
 struct Pending {
@@ -88,7 +87,6 @@ impl Cache {
         let hex = key.0.to_hex();
         self.inner.root.join(&hex[..2]).join(&hex[2..])
     }
-
 
     /// Best effort at exit. Never block on admission to a stalled writer.
     pub fn flush(&self) {
@@ -177,6 +175,7 @@ impl Cache {
         if output.len() > PENDING_BYTES - pending.bytes || pending.entries.contains_key(&path) {
             return;
         }
+        // The retained slice has exactly output.len() bytes, regardless of Vec capacity.
         let bytes: Arc<[u8]> = output.into();
         let job = WriteJob::Entry { path: path.clone(), bytes: bytes.clone(), replace };
         if sender.try_send(job).is_ok() {
@@ -251,7 +250,6 @@ impl Cache {
         Ok(path.clone())
     }
 }
-
 
 // Only the cache owns the sender. Dropping its last handle disconnects the
 // channel and leaves the worker to drain any accepted jobs without joining.
@@ -674,22 +672,24 @@ mod tests {
         let (sender, receiver) = sync_channel(1);
         assert!(cache.inner.writer.set(Some(sender)).is_ok());
         cache.enqueue_write("held".into(), vec![1; 16], false);
-        for i in 0..64 {
-            cache.enqueue_write(i.to_string().into(), vec![2; 32], false);
-        }
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                scope.spawn(move || cache.enqueue_write(i.to_string().into(), vec![2; 32], false));
+            }
+        });
         let state = cache.inner.pending.lock().unwrap();
         assert_eq!((state.entries.len(), state.bytes), (1, 16));
         drop(state);
         let start = std::time::Instant::now();
         cache.flush_for(Duration::from_millis(20));
-        let held = receiver.recv().unwrap();
+        let held = receiver.try_recv().unwrap();
         // Queue space is now available but not enough byte budget.
         cache.enqueue_write("excess".into(), vec![0; PENDING_BYTES], false);
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 16);
         cache.flush_for(Duration::from_millis(20));
         drop(dir);
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(matches!(receiver.recv().unwrap(), WriteJob::Flush(_)));
+        assert!(matches!(receiver.try_recv().unwrap(), WriteJob::Flush(_)));
         assert!(receiver.recv().is_err());
         drop(held);
     }
