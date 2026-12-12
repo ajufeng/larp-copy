@@ -193,9 +193,9 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install stable Rust toolchain
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         if: steps.filter.outputs.code_changed == 'true'
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
