@@ -81,6 +81,17 @@ static REQUESTED_US: AtomicU64 = AtomicU64::new(0);
 /// menu's or `settings.ini`'s `frame_rate`), 0 before any.
 static SETTING_RATE: AtomicU32 = AtomicU32::new(0);
 
+/// The title's frame-rate cap now, in frames a second (0: uncapped).
+///
+/// This is the settings' `frame_rate` as last applied by [`setting_rate`];
+/// the environment's `LARP_FRAME_RATE` is already folded into that value
+/// (and the settings only take it in 1..=1000). Before the settings apply,
+/// 0. This is the **maximum** the title aims for, not the rate a frame
+/// happened to take.
+pub fn target_fps() -> u32 {
+    SETTING_RATE.load(Ordering::Relaxed)
+}
+
 /// A cap above 60 frames a second, if one is asked for: `LARP_FRAME_RATE`
 /// when set (it fixes the setting), else the settings' `frame_rate`.
 fn rate_above_sixty() -> Option<u32> {
@@ -283,4 +294,23 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{setting_rate, target_fps};
+
+    #[test]
+    fn target_fps_is_the_settings_effective_cap() {
+        // `setting_rate` holds the effective cap: the environment's
+        // `LARP_FRAME_RATE` is folded in by the settings before this, so the
+        // value here is the one the title is actually capped to.
+        setting_rate(30);
+        assert_eq!(target_fps(), 30);
+        setting_rate(0);
+        assert_eq!(target_fps(), 0);
+        setting_rate(144);
+        assert_eq!(target_fps(), 144);
+        setting_rate(0);
+    }
 }
