@@ -2264,6 +2264,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    let mapped = guard.heap.as_ref().is_some_and(|h| h.mapping.is_some());
     let out = if guard.queued.is_empty() {
         None
     } else {
@@ -2274,6 +2275,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     drop(guard);
     count(HELD_US, held.elapsed().as_micros() as u64);
     drop(made);
+    if mapped && out.is_some() {
+        crate::host::host_if_initialized().expect("a live fed heap").order_feed_overwrite();
+    }
     out
 }
 

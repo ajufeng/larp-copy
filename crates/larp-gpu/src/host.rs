@@ -2796,133 +2796,6 @@ pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
 
-impl Host {
-    /// Serialize CPU writes with submission setup. A busy submitter, an
-    /// outstanding consumer or an earlier copy always selects staging.
-    pub(crate) fn try_idle_feed_write(&self, write: impl FnOnce()) -> bool {
-        let Ok(_lock) = self.submitted.try_lock() else { return false };
-        if started() > finished() || COPIES_UNSIGNALLED.load(Ordering::Acquire) {
-            return false;
-        }
-        // SAFETY: the host owns the fence for this entire call.
-        let completed = unsafe { self.copy_fence.GetCompletedValue() };
-        if completed == u64::MAX || completed < self.copy_sent.load(Ordering::Acquire) {
-            return false;
-        }
-        write();
-        // Flush write-combined stores before another thread submits a list.
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: SSE is part of x86-64.
-        unsafe { std::arch::x86_64::_mm_sfence() };
-        #[cfg(not(target_arch = "x86_64"))]
-        std::sync::atomic::fence(Ordering::SeqCst);
-        true
-    }
-
-    pub(crate) fn mapped_feed(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap, usize)> {
-        if on_wine() || !self.is_discrete_nvidia() {
-            return None;
-        }
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-        // SAFETY: the options structure matches the feature and size.
-        unsafe {
-            self.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS16,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }.ok()?;
-        if !options.GPUUploadHeapSupported.as_bool() {
-            return None;
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: lead.checked_add(size)?,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: the new heap and placed resource stay with the fed shadow.
-        unsafe { self.device.CreateHeap(&desc, &mut heap) }.ok()?;
-        let heap = heap?;
-        let buffer = self.uav_buffer_from(&heap, lead, size)?;
-        let mut ptr = std::ptr::null_mut();
-        let no_reads = D3D12_RANGE { Begin: 0, End: 0 };
-        // SAFETY: the CPU only writes this persistent mapping.
-        unsafe { buffer.Map(0, Some(&no_reads), Some(&mut ptr)) }.ok()?;
-        if ptr.is_null() {
-            return None;
-        }
-        crate::hostmem::heap(Pool::FedHeap, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
-        note_buffer("mapped fed heap", &buffer, size);
-        Some((buffer, heap, ptr as usize))
-    }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires a D3D12 adapter, run in isolation"]
-fn mapped_feed_versions_survive_a_delayed_graphics_read() {
-    let h = host().unwrap();
-    let queue = crate::queues::GRAPHICS;
-    let size = 512 << 10;
-    let (dst, _heap, ptr) = h.mapped_feed(size, 0).expect("native NVIDIA GPU_UPLOAD");
-    let gate: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
-    let done: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
-
-    let send = |byte: u8| h.try_idle_feed_write(|| {
-        // SAFETY: the resource stays mapped until both readbacks complete.
-        unsafe { (ptr as *mut u8).write_bytes(byte, size as usize) };
-    });
-    {
-        let _busy = h.submitted.lock().unwrap();
-        assert!(!send(0x33));
-    }
-    let mut reads = Vec::new();
-    for version in 1..=2 {
-        assert!(send(version as u8 * 0x11));
-        let submitted = h.submitted.lock().unwrap();
-        let read = h.read_back_buffer(Pool::FedHeap, size).unwrap();
-        let (lease, list) = h.small_list().unwrap();
-        // SAFETY: the gate delays execution, and all resources and command
-        // allocators remain alive through the graphics completion signal.
-        unsafe {
-            list.CopyBufferRegion(&read, 0, &dst, 0, size);
-            list.Close().unwrap();
-            h.behind_copies(queue);
-            h.with_queue(queue, |q| {
-                q.Wait(&gate, version).unwrap();
-                q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
-                q.Signal(&done, version).unwrap();
-            });
-            let stamp = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
-            drop(submitted);
-            assert!(!send(0x33));
-            assert!(done.GetCompletedValue() < version);
-            gate.Signal(version).unwrap();
-            let start = std::time::Instant::now();
-            while done.GetCompletedValue() < version {
-                assert!(start.elapsed().as_secs() < 10);
-                std::thread::yield_now();
-            }
-            FINISHED.store(stamp, Ordering::SeqCst);
-        }
-        reads.push((read, lease, list));
-    }
-    for (i, (read, _, _)) in reads.iter().enumerate() {
-        let mut ptr = std::ptr::null_mut();
-        // SAFETY: both GPU writes have retired, and the mapping spans size.
-        unsafe {
-            read.Map(0, None, Some(&mut ptr)).unwrap();
-            let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize);
-            assert!(data.iter().all(|&b| b == (i as u8 + 1) * 0x11));
-            read.Unmap(0, None);
-        }
-    }
-
-}
-
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
@@ -22587,4 +22460,158 @@ mod graphics_queue_lock_tests {
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
     }
+}
+
+impl Host {
+    /// Serialize CPU writes with submission setup. A busy submitter, an
+    /// outstanding consumer or an earlier copy always selects staging.
+    pub(crate) fn try_idle_feed_write(&self, write: impl FnOnce()) -> bool {
+        let Ok(_lock) = self.submitted.try_lock() else { return false };
+        if started() > finished() || COPIES_UNSIGNALLED.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: the host owns the fence for this entire call.
+        let completed = unsafe { self.copy_fence.GetCompletedValue() };
+        if completed == u64::MAX || completed < self.copy_sent.load(Ordering::Acquire) {
+            return false;
+        }
+        write();
+        // Flush write-combined stores before another thread submits a list.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: SSE is part of x86-64.
+        unsafe { std::arch::x86_64::_mm_sfence() };
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+        true
+    }
+
+    /// Called under submitted before draining a mapped heap to the copy
+    /// queue. Only wait for signals already submitted, never a future list.
+    pub(crate) fn order_feed_overwrite(&self) {
+        for (fence, sent) in self.fences.iter().zip(&self.signalled) {
+            let at = sent.load(Ordering::Acquire);
+            // SAFETY: both queues and their fences belong to this host.
+            if unsafe { fence.GetCompletedValue() } < at
+                && let Err(e) = unsafe { self.copy_queue.Wait(fence, at) }
+            {
+                fail(format_args!("could not order the mapped heap overwrite ({e})"));
+            }
+        }
+    }
+
+    pub(crate) fn mapped_feed(&self, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap, usize)> {
+        if on_wine() || !self.is_discrete_nvidia() {
+            return None;
+        }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: the options structure matches the feature and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        }.ok()?;
+        if !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.checked_add(size)?,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: the new heap and placed resource stay with the fed shadow.
+        unsafe { self.device.CreateHeap(&desc, &mut heap) }.ok()?;
+        let heap = heap?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
+        let mut ptr = std::ptr::null_mut();
+        let no_reads = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: the CPU only writes this persistent mapping.
+        unsafe { buffer.Map(0, Some(&no_reads), Some(&mut ptr)) }.ok()?;
+        if ptr.is_null() {
+            return None;
+        }
+        crate::hostmem::heap(Pool::FedHeap, &heap);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        note_buffer("mapped fed heap", &buffer, size);
+        Some((buffer, heap, ptr as usize))
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 adapter, run in isolation"]
+fn mapped_feed_versions_survive_a_delayed_graphics_read() {
+    let h = host().unwrap();
+    let queue = crate::queues::GRAPHICS;
+    let size = 512 << 10;
+    let (dst, _heap, ptr) = h.mapped_feed(size, 0).expect("native NVIDIA GPU_UPLOAD");
+    let gate: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    let done: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+
+    let send = |byte: u8| h.try_idle_feed_write(|| {
+        // SAFETY: the resource stays mapped until both readbacks complete.
+        unsafe { (ptr as *mut u8).write_bytes(byte, size as usize) };
+    });
+    {
+        let _busy = h.submitted.lock().unwrap();
+        assert!(!send(0x33));
+    }
+    let mut reads = Vec::new();
+    let (upload, src) = h.upload_buffer(Pool::FedHeap, size).unwrap();
+    // SAFETY: the upload is held until the second graphics read completes.
+    unsafe { src.write_bytes(0x22, size as usize) };
+    assert!(send(0x11));
+    for version in 1..=2 {
+        let mut submitted = h.submitted.lock().unwrap();
+        let read = h.read_back_buffer(Pool::FedHeap, size).unwrap();
+        let (lease, list) = h.small_list().unwrap();
+        // SAFETY: the gate delays execution, and all resources and command
+        // allocators remain alive through the graphics completion signal.
+        unsafe {
+            list.CopyBufferRegion(&read, 0, &dst, 0, size);
+            list.Close().unwrap();
+            h.behind_copies(queue);
+            h.with_queue(queue, |q| {
+                q.Wait(&gate, version).unwrap();
+                q.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                q.Signal(&done, version).unwrap();
+            });
+            let stamp = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
+            h.signal(&mut submitted, queue).unwrap();
+            drop(submitted);
+            assert!(!send(0x22));
+            if version == 1 {
+                let _lock = h.submitted.lock().unwrap();
+                h.order_feed_overwrite();
+                h.copy_send_refs(stamp + 1, &[CopyRef {
+                    class: CopyClass::Heap, to: &dst, from: &upload, offset: 0, at: 0, len: size,
+                }]);
+                h.signal_copies();
+                assert!(h.copy_fence.GetCompletedValue() < h.copy_sent.load(Ordering::Acquire));
+            }
+            assert!(done.GetCompletedValue() < version);
+            gate.Signal(version).unwrap();
+            let start = std::time::Instant::now();
+            while done.GetCompletedValue() < version {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::yield_now();
+            }
+            FINISHED.store(stamp, Ordering::SeqCst);
+        }
+        reads.push((read, lease, list));
+    }
+    for (i, (read, _, _)) in reads.iter().enumerate() {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: both GPU writes have retired, and the mapping spans size.
+        unsafe {
+            read.Map(0, None, Some(&mut ptr)).unwrap();
+            let data = std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize);
+            assert!(data.iter().all(|&b| b == (i as u8 + 1) * 0x11));
+            read.Unmap(0, None);
+        }
+    }
+    assert!(send(0x33));
 }
