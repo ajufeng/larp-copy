@@ -1937,7 +1937,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     retire_release_payload(1, bytes, [object]);
 }
 
-fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+/// Retire a release-only batch after in-flight submissions, charging each item to the reaper.
+pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
     debug_assert_eq!(entries, object.len());
     retire_release_payload(object.len(), bytes, object.into_iter());
 }
