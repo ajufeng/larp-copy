@@ -75,3 +75,28 @@ fn a_define_is_found_through_quoted_includes_and_nowhere_else() {
     // A system include (<...>) is not one of ours.
     assert!(!shader_sources::mentions("#include <counts.hlsli>\n", dir, needle, &mut read));
 }
+
+#[test]
+fn shadow_queries_share_walks_and_keep_the_nonnegative_ray_interval() {
+    for source in [
+        include_str!("../../../shaders/replace/ffd9788ba9fec033.compute.hlsl"),
+        include_str!("../../../shaders/replace/1250dc0656b3c091.compute.hlsl"),
+        include_str!("../../../shaders/replace/fb515ca95d694c18.compute.hlsl"),
+    ] {
+        let (helpers, main) = source.split_once("void comp_main()").unwrap();
+        let walks = helpers.matches(".TraceRayInline(").count();
+        assert!((2..=10).contains(&walks));
+        assert_eq!(helpers.matches("[noinline]").count(), walks);
+        assert!(!main.contains(".TraceRayInline("));
+        assert_eq!(main.matches("rq_hit = trace_near_").count(), 24);
+        assert_eq!(main.matches("rq_hit = trace_far_").count(), 12);
+        let sites = main.split("float rq_tmin = ").skip(1).collect::<Vec<_>>();
+        assert_eq!(sites.len(), 36);
+        for site in sites {
+            let raw = site.strip_prefix("max(").unwrap().split_once(", 0.0f);").unwrap().0;
+            assert!(site.contains(&format!("(rq_tmin < rq_tmax) && !isnan({raw})")));
+            assert!(site.contains("rq_origin.z, rq_tmin,"));
+            assert!(site.contains("rq_direction.z, rq_tmax,"));
+        }
+    }
+}
