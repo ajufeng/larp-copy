@@ -1825,8 +1825,38 @@ struct ReleaseEntry {
     at: u64,
     entries: usize,
     bytes: usize,
-    #[allow(dead_code)]
-    object: Box<dyn std::any::Any + Send>,
+    object: Box<dyn ReleasePayload>,
+}
+
+// Keep one completion stamp per group. Only move a bounded prefix when
+// admission is partial, leaving the original allocation with the inline tail.
+trait ReleasePayload: Send {
+    fn take_prefix(&mut self, _count: usize) -> Option<Box<dyn ReleasePayload>> {
+        None
+    }
+}
+
+impl<T: Send> ReleasePayload for [T; 1] {}
+
+fn release_prefix<T>(items: &mut std::vec::IntoIter<T>, count: usize) -> std::vec::IntoIter<T> {
+    items.take(count).collect::<Vec<_>>().into_iter()
+}
+
+impl<T: Send + 'static> ReleasePayload for std::vec::IntoIter<T> {
+    fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+        Some(Box::new(release_prefix(self, count)))
+    }
+}
+
+impl<A: Send + 'static, B: Send + 'static, C: Send + 'static> ReleasePayload
+    for (std::vec::IntoIter<A>, std::vec::IntoIter<B>, std::vec::IntoIter<C>)
+{
+    fn take_prefix(&mut self, count: usize) -> Option<Box<dyn ReleasePayload>> {
+        let a = release_prefix(&mut self.0, count);
+        let b = release_prefix(&mut self.1, count - a.len());
+        let c = release_prefix(&mut self.2, count - a.len() - b.len());
+        Some(Box::new((a, b, c)))
+    }
 }
 
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
@@ -1897,10 +1927,15 @@ pub(crate) fn reaper_stats() -> ReaperStats {
 }
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    retire_release_many(1, bytes, object);
+    retire_release_payload(1, bytes, [object]);
 }
 
-pub(crate) fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: T) {
+fn retire_release_many<T: Send + 'static>(entries: usize, bytes: usize, object: Vec<T>) {
+    debug_assert_eq!(entries, object.len());
+    retire_release_payload(object.len(), bytes, object.into_iter());
+}
+
+fn retire_release_payload(entries: usize, bytes: usize, object: impl ReleasePayload + 'static) {
     let entries = entries.max(1);
     #[cfg(test)]
     run_retire_entry_hook();
@@ -2160,7 +2195,23 @@ fn bury_release_with(
         let mut cur_bytes = REAPER_BYTES.load(Ordering::Acquire);
         let mut reserved_entries = 0usize;
         let mut reserved_bytes = 0usize;
-        for entry in release_done.drain(..) {
+        for mut entry in release_done.drain(..) {
+            // As in reap_now, keep the full byte charge for a sized prefix.
+            let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(cur_bytes);
+            let unit = if entry.bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
+            let fit = REAPER_ENTRY_BUDGET.saturating_sub(cur_entries).min(free_bytes / unit);
+            if fit > 0 && fit < entry.entries && entry.bytes <= free_bytes
+                && let Some(prefix) = entry.object.take_prefix(fit)
+            {
+                let tail = std::mem::replace(&mut entry.object, prefix);
+                inline.push(ReleaseEntry {
+                    at: entry.at,
+                    entries: entry.entries - fit,
+                    bytes: entry.bytes,
+                    object: tail,
+                });
+                entry.entries = fit;
+            }
             let (e_entries, e_bytes) = reaper_entry_charge(entry.entries, entry.bytes);
             if let (Some(next_entries), Some(next_bytes)) =
                 (cur_entries.checked_add(e_entries), cur_bytes.checked_add(e_bytes))
@@ -2237,7 +2288,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
         excess = object.into_iter();
         excess.by_ref().take(entries).collect()
     };
-    let entry = ReleaseEntry { at: 0, entries, bytes, object: Box::new(prefix) };
+    let entry = ReleaseEntry { at: 0, entries, bytes, object: Box::new(prefix.into_iter()) };
     let result = reaper_try_enqueue_locked(tx, &mut pending, vec![entry], entries, charged_bytes);
     drop(pending);
     // Channel rejection and excess items must run destructors outside the lock.
@@ -9361,10 +9412,10 @@ impl Host {
             if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
                 // A copy length does not bound the destination or shadow backing.
                 let bytes = if pieces.is_empty() && retired_shadows.is_empty() { retired_bytes } else { 0 };
-                retire_release_many(
+                retire_release_payload(
                     pieces.len() + retired_up.len() + retired_shadows.len(),
                     bytes,
-                    (pieces, retired_up, retired_shadows),
+                    (pieces.into_iter(), retired_up.into_iter(), retired_shadows.into_iter()),
                 );
             }
         }
@@ -19089,7 +19140,7 @@ mod execute_own_retirement_tests {
                 at: 0,
                 entries: 1,
                 bytes: 64,
-                object: Box::new(FlagOnDrop(Arc::clone(&dropped_release))),
+                object: Box::new([FlagOnDrop(Arc::clone(&dropped_release))]),
             }],
         );
 
@@ -19192,13 +19243,13 @@ mod execute_own_retirement_tests {
                 at: 401,
                 entries: 1,
                 bytes: 64,
-                object: Box::new(FlagOnDrop(Arc::clone(&rel_401))),
+                object: Box::new([FlagOnDrop(Arc::clone(&rel_401))]),
             });
             rr.push(ReleaseEntry {
                 at: 402,
                 entries: 1,
                 bytes: 64,
-                object: Box::new(FlagOnDrop(Arc::clone(&rel_402))),
+                object: Box::new([FlagOnDrop(Arc::clone(&rel_402))]),
             });
         }
         RETIRED_QUEUED.store(4, Ordering::SeqCst);
@@ -19220,6 +19271,69 @@ mod execute_own_retirement_tests {
         assert_eq!(retired_waiting(), 0);
         assert_eq!(RETIRED.lock().unwrap().capacity(), r_cap);
         assert_eq!(RETIRED_RELEASE.lock().unwrap().capacity(), rr_cap);
+    }
+
+    #[test]
+    fn reaper_mixed_prefix_crosses_collection_boundaries() {
+        let drops = [(); 4].map(|_| Arc::new(AtomicUsize::new(0)));
+        let item = |i: usize| CountDrop(drops[i].clone());
+        let mut group = (
+            vec![item(0)].into_iter(),
+            vec![item(1), item(2)].into_iter(),
+            vec![item(3)].into_iter(),
+        );
+        let prefix = group.take_prefix(2).unwrap();
+        drop(group);
+        assert_eq!(drops.each_ref().map(|n| n.load(Ordering::SeqCst)), [0, 0, 1, 1]);
+        drop(prefix);
+        assert_eq!(drops.each_ref().map(|n| n.load(Ordering::SeqCst)), [1; 4]);
+    }
+
+    #[test]
+    fn reaper_grouped_unknown_releases_only_excess_inline_after_completion() {
+        struct Probe(Arc<AtomicUsize>, Arc<AtomicBool>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.1.store(REAPER_PENDING_TIMESTAMPS.try_lock().is_ok(), Ordering::SeqCst);
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let _state = StateGuard::enter(470, 470);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(63 * 1024 * 1024, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let first = Arc::new(AtomicUsize::new(0));
+        let last = Arc::new(AtomicUsize::new(0));
+        let counts = || (first.load(Ordering::SeqCst), last.load(Ordering::SeqCst));
+        STARTED.store(471, Ordering::SeqCst);
+        let unlocked = Arc::new(AtomicBool::new(false));
+        retire_release_many(2, 0, vec![
+            Probe(first.clone(), unlocked.clone()),
+            Probe(last.clone(), unlocked.clone()),
+        ]);
+        bury(470);
+        let before = counts();
+        FINISHED.store(471, Ordering::SeqCst);
+        bury(471);
+        let inline = counts();
+        let outside_lock = unlocked.load(Ordering::SeqCst);
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(before, (0, 0));
+        assert_eq!(inline, (0, 1));
+        assert!(outside_lock);
+        assert_eq!(stats.queued_entries, 2);
+        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
+        assert_eq!(counts(), (1, 1));
     }
 
     #[test]
@@ -19487,7 +19601,7 @@ mod execute_own_retirement_tests {
                 at: 540,
                 entries: 1,
                 bytes: if i == 0 { 1 } else { 1024 * 1024 },
-                object: Box::new(CountDrop(Arc::clone(&dropped_full))),
+                object: Box::new([CountDrop(Arc::clone(&dropped_full))]),
             })
             .collect();
         let recycled = bury_release_with(&full_tx, batch_full);
@@ -19506,7 +19620,7 @@ mod execute_own_retirement_tests {
                 at: 540,
                 entries: 1,
                 bytes: 1,
-                object: Box::new(CountDrop(Arc::clone(&dropped_partial))),
+                object: Box::new([CountDrop(Arc::clone(&dropped_partial))]),
             })
             .collect();
         let _ = bury_release_with(&full_tx, batch_partial);
@@ -19526,7 +19640,7 @@ mod execute_own_retirement_tests {
                 at: 540,
                 entries: 2,
                 bytes: 512 * 1024,
-                object: Box::new(CountDrop(Arc::clone(&dropped_disc))),
+                object: Box::new([CountDrop(Arc::clone(&dropped_disc))]),
             })
             .collect();
         let _ = bury_release_with(&disc_tx, batch_disc);
