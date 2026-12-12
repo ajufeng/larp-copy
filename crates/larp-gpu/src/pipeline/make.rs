@@ -35,6 +35,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "affinity.rs"]
+mod affinity;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -2965,8 +2969,15 @@ fn workers() -> bool {
         let mut running = false;
         guard_start();
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
-            running |= spawn_worker_slot(Some((i, steady)));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let plan = affinity::plan(while_held);
+        for index in 0..while_held {
+            running |= spawn_worker_slot(Some(HoldRole {
+                index,
+                steady,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                mask: plan.get(index).copied().flatten(),
+            }));
         }
         running
     })
@@ -3230,7 +3241,15 @@ fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
 
-fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
+#[derive(Clone, Copy)]
+struct HoldRole {
+    index: usize,
+    steady: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mask: Option<usize>,
+}
+
+fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
     if let Some(stack) = worker_stack() {
@@ -3247,10 +3266,14 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             (Some(lock), Some(mark)) => (lock, mark),
             _ => (&spare.0, &spare.1),
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mask = hold_role
+            .and_then(|role| role.mask)
+            .filter(|_| affinity::unrestricted_thread());
         let mut raised: Option<bool> = None;
         loop {
-            if let Some((i, steady)) = hold_role
-                && leaves(i, steady, warming_up())
+            if let Some(role) = hold_role
+                && leaves(role.index, role.steady, warming_up())
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -3279,6 +3302,11 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
+                // ready marks the first ask before queueing or boosting this pipeline.
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let _affinity = mask.and_then(|cpu| {
+                    affinity::pin(cpu, warming_up(), p.asked.load(Ordering::Relaxed))
+                });
                 p.make();
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
