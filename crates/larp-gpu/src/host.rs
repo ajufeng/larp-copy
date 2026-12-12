@@ -71,11 +71,11 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
-    /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
+    /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`,
     /// `UpdateTileMappings`, and swap-chain `Present` calls on `queues[GRAPHICS]`
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
-    graphics_queue_lock: Mutex<()>,
+    graphics_turn: GraphicsTurn,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -97,11 +97,6 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
-    /// The graphics queue's fence value signalled behind the latest
-    /// [`Host::run_own`] submission (stored under the submission lock), so
-    /// `late` `COMPUTE` flights claiming `started + 1` do not land and bury
-    /// before `GRAPHICS` reaches it.
-    run_own_fence: std::sync::atomic::AtomicU64,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -168,8 +163,8 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
 ///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
 /// - bits `40..52` (`& REG_COUNT_MASK`, `>> REG_SHIFT`): count of [`Host::submit`],
-///   [`Host::execute_own`], and [`Host::run_own`] calls currently between
-///   [`enter_submit_guard`] entry and post-stamp completion;
+///   [`Host::execute_own`] and [`Host::run_own`] calls currently between [`enter_submit_guard`] entry and post-stamp
+///   completion;
 /// - bits `52..64` (`& RETIRE_GATE_MASK`, `>> RETIRE_GATE_SHIFT`): re-entrant idle retire-gate
 ///   depth held across inline `drop(object)` in [`retire`] and [`retire_release`] (re-entrant so
 ///   completion drops such as `rt::Remake::drop` that recursively call [`retire`] stay lock-free
@@ -230,10 +225,9 @@ impl Drop for IdleRetireGateGuard {
 /// - `compare_exchange` increments `retire_gate_count` only when `reg_count == 0` (and below
 ///   [`RETIRE_GATE_MAX`]).
 /// - Any submitter that exited `reg_count` earlier released [`DisarmRegisteringOnDrop`] strictly
-///   after advancing [`STARTED`] in [`ActiveGuard::advance_started`], completing
-///   [`ActiveGuard::finish_run_own`], or aborting in [`ActiveGuard::drop`] under [`SUBMIT_WINDOW`]
-///   without submitting, so its [`STARTED`] update (or `run_own` deferral stamp) is visible to
-///   the post-CAS `STARTED <= FINISHED` check.
+///   after advancing [`STARTED`] in [`ActiveGuard::advance_started`] (or aborted in
+///   [`ActiveGuard::drop`] under [`SUBMIT_WINDOW`] without submitting), so its [`STARTED`] update
+///   is visible to the post-CAS `STARTED <= FINISHED` check.
 /// - While `retire_gate_count > 0`, no new submitter can pass [`enter_submit_guard`]'s gate CAS,
 ///   so [`STARTED`] cannot advance and no new submission can begin using host resources until
 ///   [`IdleRetireGateGuard`] drops strictly after `drop(object)` completes.
@@ -291,10 +285,6 @@ struct SubmitWindow {
     retired_out_of_order: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
     pending_release: Vec<ReleaseEntry>,
-    /// Minimum stamp (`STARTED + 1`) established by an overlapping
-    /// [`ActiveGuard::finish_run_own`] while other pre-[`STARTED`] guards kept
-    /// items queued in `SUBMIT_WINDOW`.
-    pending_floor: u64,
     keep_retired: Vec<(u64, Retired)>,
     keep_release: Vec<ReleaseEntry>,
 }
@@ -307,7 +297,6 @@ impl SubmitWindow {
             retired_out_of_order: Vec::new(),
             pending_retired: Vec::new(),
             pending_release: Vec::new(),
-            pending_floor: 0,
             keep_retired: Vec::new(),
             keep_release: Vec::new(),
         }
@@ -357,15 +346,6 @@ impl SubmitWindow {
         }
         (ready_retired, ready_release)
     }
-
-    fn clear_pending_floor_if_idle(&mut self) {
-        if self.active.is_empty()
-            && self.pending_retired.is_empty()
-            && self.pending_release.is_empty()
-        {
-            self.pending_floor = 0;
-        }
-    }
 }
 
 static SUBMIT_WINDOW: Mutex<SubmitWindow> = Mutex::new(SubmitWindow::new());
@@ -386,34 +366,15 @@ impl ActiveGuard {
     fn advance_started(mut self) -> u64 {
         let token = self.token.take().expect("active submit guard already consumed");
         let _disarm = DisarmRegisteringOnDrop;
-        let (number, stamp, ready_retired, ready_release) = {
+        let (number, ready_retired, ready_release) = {
             let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
             let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;
             win.complete_token(token);
-            let stamp = number.max(win.pending_floor);
             let (ready_retired, ready_release) = win.drain_ready();
-            win.clear_pending_floor_if_idle();
-            (number, stamp, ready_retired, ready_release)
+            (number, ready_retired, ready_release)
         };
-        stamp_ready_retirements(stamp, ready_retired, ready_release);
+        stamp_ready_retirements(number, ready_retired, ready_release);
         number
-    }
-
-    fn finish_run_own(mut self) {
-        let Some(token) = self.token.take() else {
-            return;
-        };
-        let _disarm = DisarmRegisteringOnDrop;
-        let (stamp, ready_retired, ready_release) = {
-            let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-            win.complete_token(token);
-            let stamp = win.pending_floor.max(STARTED.load(Ordering::SeqCst) + 1);
-            win.pending_floor = stamp;
-            let (ready_retired, ready_release) = win.drain_ready();
-            win.clear_pending_floor_if_idle();
-            (stamp, ready_retired, ready_release)
-        };
-        stamp_ready_retirements(stamp, ready_retired, ready_release);
     }
 }
 
@@ -426,9 +387,8 @@ impl Drop for ActiveGuard {
         let (stamp, ready_retired, ready_release) = {
             let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
             win.complete_token(token);
-            let stamp = STARTED.load(Ordering::SeqCst).max(win.pending_floor);
+            let stamp = STARTED.load(Ordering::SeqCst);
             let (ready_retired, ready_release) = win.drain_ready();
-            win.clear_pending_floor_if_idle();
             (stamp, ready_retired, ready_release)
         };
         if ready_retired.is_empty() && ready_release.is_empty() {
@@ -4471,13 +4431,12 @@ fn create() -> windows::core::Result<Host> {
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
-            graphics_queue_lock: Mutex::new(()),
+            graphics_turn: GraphicsTurn::default(),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
-            run_own_fence: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -6814,38 +6773,6 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
 }
 
-/// Returns the `(queue, fence_value)` a `late` flight must reach at fence
-/// completion `completed`: its own queue's fence first, then any prior
-/// [`Host::run_own`] graphics fence mark on a `COMPUTE` flight.
-fn flight_wait(flight: &Flight, completed: [u64; 2]) -> (usize, u64) {
-    if flight.fence > completed[flight.queue] {
-        (flight.queue, flight.fence)
-    } else if flight.after_graphics > completed[crate::queues::GRAPHICS] {
-        (crate::queues::GRAPHICS, flight.after_graphics)
-    } else {
-        (flight.queue, flight.fence)
-    }
-}
-
-/// Returns how many items from the front of `items` can land at fence
-/// completion `completed`, or `Err((queue, target))` when the frontmost flight
-/// is still waiting on a fence value.
-fn next_landable(items: &[Late], completed: [u64; 2]) -> Result<usize, (usize, u64)> {
-    let fences: Vec<Option<(usize, u64)>> = items
-        .iter()
-        .map(|l| match l {
-            Late::Run(flight) => Some(flight_wait(flight, completed)),
-            _ => None,
-        })
-        .collect();
-    let n = landable(&fences, completed);
-    if n == 0 {
-        Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)))
-    } else {
-        Ok(n)
-    }
-}
-
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -7058,9 +6985,6 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
-    /// For `COMPUTE` flights, the graphics fence mark of the latest prior
-    /// [`Host::run_own`], or `0`.
-    after_graphics: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -7090,9 +7014,6 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
-    /// For `COMPUTE` flights, the graphics fence mark of the latest prior
-    /// [`Host::run_own`], or `0`.
-    after_graphics: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -8859,13 +8780,21 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
+                let fences: Vec<Option<(usize, u64)>> = line
+                    .line
+                    .iter()
+                    .map(|l| match l {
+                        Late::Run(flight) => Some((flight.queue, flight.fence)),
+                        _ => None,
+                    })
+                    .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = match next_landable(&line.line, completed) {
-                    Ok(n) => n,
+                let n = landable(&fences, completed);
+                if n == 0 {
                     // The first thing is a flight the card has not run.
-                    Err(wait) => break Err(wait),
-                };
+                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -9594,10 +9523,6 @@ impl Host {
 
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
-        #[cfg(test)]
-        if HOST.get().and_then(|h| h.as_ref()).is_none_or(|h| !std::ptr::eq(h, self)) {
-            return None;
-        }
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
         static WATCH: std::sync::Once = std::sync::Once::new();
         let clock = CLOCK
@@ -12530,7 +12455,6 @@ impl Host {
                 number: sent.number,
                 queue: sent.queue,
                 fence: sent.fence,
-                after_graphics: sent.after_graphics,
                 lists,
                 order,
                 card: sent.card,
@@ -12559,80 +12483,96 @@ impl Host {
         n_lists
     }
 
-    /// Runs `f` with host command queue `queue`, holding `graphics_queue_lock`
+    /// Runs `f` with the graphics turn reserved
     /// when `queue == crate::queues::GRAPHICS` so concurrent frame-generation
     /// `Present` / `run_own` calls on the pacer thread cannot race against
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
-        with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
+        with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
-    /// Presents `swap_chain` while holding `graphics_queue_lock` so the
+    /// Presents `swap_chain` during a graphics turn so the
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
         })
     }
 
-    /// Runs `list`, a closed list of frame generation's
-    /// (`crate::dlssfg`), on the graphics queue, behind everything sent to
-    /// it so far, and signals `fence` with `value` behind it. The list
-    /// reads the texture the title presents and textures of the caller's
-    /// own, and writes those and the swap chain's buffer: nothing a flight
-    /// lands, so it is no flight and nothing settles for it.
-    ///
-    /// Enters [`enter_submit_guard`] before waiting for `self.submitted`
-    /// so retirements stay deferred during contention, and holds
-    /// `self.submitted` across `ExecuteCommandLists`, `Signal(fence, value)`,
-    /// `self.signal` on `fences[GRAPHICS]` (recorded in `self.run_own_fence`),
-    /// `card_sent`, and [`ActiveGuard::finish_run_own`] so `Host::submit`
-    /// cannot advance `STARTED` ahead of this list and `late` `COMPUTE`
-    /// flights cannot land and `bury(started + 1)` before `fences[GRAPHICS]`
-    /// completes this mark.
-    ///
-    /// Only return Err before execution. Presenting may immediately reset
-    /// the allocator on Err and tracks successful runs by the caller fence.
+    /// Executes a frame-generation list. Only a failure before execution can
+    /// return to the allocator pool. The caller tracks reuse with its own fence.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        let cmd: ID3D12CommandList = list.cast()?;
-        let active = enter_submit_guard();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: the closed list and caller fence share the graphics queue
-        // lock with Present. Release it before signal takes it again.
-        let signalled = self.with_queue(crate::queues::GRAPHICS, |queue| unsafe {
-            queue.ExecuteCommandLists(&[Some(cmd)]);
-            queue.Signal(fence, value)
-        });
-        let graphics = crate::queues::GRAPHICS;
-        match self.signal(&mut submitted, graphics) {
-            Ok(mark) => self.run_own_fence.store(mark, Ordering::Release),
-            Err(error) => {
-                // The list ran. Returning an error for our extra mark would
-                // let the caller reuse its allocator as if nothing was sent.
-                // SAFETY: the caller keeps its fence live for this call.
-                let completed = unsafe { fence.GetCompletedValue() };
-                if signalled.is_err() || completed == u64::MAX || completed < value {
-                    // A later signal on the same queue covers this list too.
-                    // Without either proof, stop as in sends_signal: letting
-                    // compute land against the previous mark is unsafe.
-                    let mark = self.signal(&mut submitted, graphics).unwrap_or_else(|retry| {
-                        fail(format_args!("frame generation: graphics fence signal failed ({error}, retry: {retry})"))
-                    });
-                    self.run_own_fence.store(mark, Ordering::Release);
-                }
-                tracing::warn!(%error, "frame generation: recovered a failed host graphics signal");
-            }
+        let cmd = list.cast()?;
+        let ahead = late();
+        if ahead {
+            late_threads();
         }
-        self.card_sent(crate::queues::GRAPHICS);
-        active.finish_run_own();
+        self.send_frame(cmd, fence, value, ahead)
+    }
+
+    fn send_frame(&self, cmd: ID3D12CommandList, fence: &ID3D12Fence, value: u64, ahead: bool) -> windows::core::Result<()> {
+        let graphics = crate::queues::GRAPHICS;
+        let active = enter_submit_guard();
+        // Timing mode has no relay. Keep registration through completion, using
+        // a private event because the submission thread owns self.event.
+        if !ahead {
+            // SAFETY: private auto-reset event, closed after the wait.
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            // SAFETY: closed list and live caller fence on this graphics queue.
+            let signal = self.with_queue(graphics, |queue| unsafe {
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(fence, value)
+            });
+            // SAFETY: both the event and caller fence stay live through the wait.
+            let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
+            if completion.is_ok() {
+                wait_card(event, "frame generation");
+            }
+            // SAFETY: no pending registration remains on the private event.
+            unsafe { let _ = windows::Win32::Foundation::CloseHandle(event); }
+            if let Err(error) = completion {
+                fail(format_args!("frame generation: caller fence failed after execution ({error})"));
+            }
+            self.card_sent(graphics);
+            return Ok(());
+        }
+
+        // Order: submitted, graphics turn, line. Publish a real flight before
+        // another submit can pass us. The relay cannot land it until the mark
+        // below, even when an earlier flight or later compute finishes first.
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let number = active.advance_started();
+        submitted[graphics] += 1;
+        let mark = submitted[graphics];
+        let turn = self.graphics_turn.reserve();
+        self.track_graphics(number, mark, None, Vec::new());
         drop(submitted);
-        if let Err(error) = signalled {
-            // The host mark protects retirement, not the caller's allocator.
+
+        let queue = &self.queues[graphics];
+        // SAFETY: closed list, caller fence and host fence are live. Our turn
+        // excludes Present and higher queue marks without holding a mutex.
+        let (caller, host) = unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            let caller = queue.Signal(fence, value);
+            let host = queue.Signal(&self.fences[graphics], mark)
+                .or_else(|_| queue.Signal(&self.fences[graphics], mark));
+            (caller, host)
+        };
+        if host.is_ok() {
+            // Release pairs with flights' Acquire of the latest queued value.
+            self.signalled[graphics].store(mark, Ordering::Release);
+        }
+        drop(turn);
+        if let Err(error) = host {
+            fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
+        }
+        if let Err(error) = caller {
             fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
         }
+        self.card_sent(graphics);
         Ok(())
     }
 
@@ -12670,9 +12610,17 @@ impl Host {
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
-        let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
         working(was_working);
+        self.track_graphics(number, fence, Some(FlightTouch::Ready(Box::new(touch))), layers);
+        drop(submitted);
+        number
+    }
+
+    /// Enqueues an externally owned list in submission order. Its owner
+    /// recycles the allocator, the relay advances FINISHED and buries resources.
+    fn track_graphics(&self, number: u64, fence: u64, touch: Option<FlightTouch>, layers: Vec<crate::cardzones::Layer>) {
+        let sent_at = crate::cardzones::sent_at();
         {
             let mut line = line();
             line.lists += 1;
@@ -12680,14 +12628,13 @@ impl Host {
                 number,
                 queue: crate::queues::GRAPHICS,
                 fence,
-                after_graphics: 0,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: None,
                 back: Vec::new(),
                 closed: Vec::new(),
                 backs: Vec::new(),
-                touch: Some(FlightTouch::Ready(Box::new(touch))),
+                touch,
                 layers,
                 sent_at,
             }));
@@ -12695,8 +12642,6 @@ impl Host {
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         LINE_MOVED.notify_one();
         RELAY_MOVED.notify_one();
-        drop(submitted);
-        number
     }
 
     /// Runs [`sweep`] outside `self.submitted.lock()` before a submission starts:
@@ -13290,16 +13235,10 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
-            let after_graphics = if queue == crate::queues::COMPUTE {
-                self.run_own_fence.load(Ordering::Acquire)
-            } else {
-                0
-            };
             let sent = Sent {
                 number: this_submission,
                 queue,
                 fence,
-                after_graphics,
                 card,
                 back,
                 closed,
@@ -18581,7 +18520,6 @@ mod execute_own_retirement_tests {
                 win.active.clear();
                 win.pending_retired.clear();
                 win.pending_release.clear();
-                win.pending_floor = 0;
                 prev
             };
             {
@@ -18617,7 +18555,6 @@ mod execute_own_retirement_tests {
                 win.retired_out_of_order.clear();
                 win.pending_retired.clear();
                 win.pending_release.clear();
-                win.pending_floor = 0;
                 win.retired_contiguous = self.retired_contiguous;
             }
             REGISTERING.store(self.registering, Ordering::SeqCst);
@@ -24297,27 +24234,49 @@ mod fullscreen_tests {
     }
 }
 
-#[inline]
-fn with_graphics_lock_for<R>(lock: &Mutex<()>, queue: usize, f: impl FnOnce() -> R) -> R {
-    if queue == crate::queues::GRAPHICS {
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        f()
-    } else {
-        f()
+/// A queue turn covers host calls that must not overlap Present. The
+/// mutex only protects transfer of the turn, never a driver call.
+#[derive(Default)]
+struct GraphicsTurn {
+    busy: Mutex<bool>,
+    available: std::sync::Condvar,
+}
+
+struct ReservedGraphics<'a>(&'a GraphicsTurn);
+
+impl GraphicsTurn {
+    fn reserve(&self) -> ReservedGraphics<'_> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut busy = self.available.wait_while(busy, |b| *b).unwrap_or_else(|e| e.into_inner());
+        *busy = true;
+        ReservedGraphics(self)
     }
+}
+
+impl Drop for ReservedGraphics<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.available.notify_one();
+    }
+}
+
+#[inline]
+fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> R) -> R {
+    let _turn = (queue == crate::queues::GRAPHICS).then(|| turn.reserve());
+    f()
 }
 
 #[cfg(test)]
 mod graphics_queue_lock_tests {
-    use super::with_graphics_lock_for;
+    use super::with_graphics_turn;
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {
-        let lock = Arc::new(Mutex::new(()));
+        let lock = Arc::new(super::GraphicsTurn::default());
         let in_critical = Arc::new(AtomicUsize::new(0));
         let overlap = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(3));
@@ -24332,7 +24291,7 @@ mod graphics_queue_lock_tests {
             handles.push(std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..2000 {
-                    with_graphics_lock_for(&lock, crate::queues::GRAPHICS, || {
+                    with_graphics_turn(&lock, crate::queues::GRAPHICS, || {
                         if in_critical.fetch_add(1, Ordering::AcqRel) != 0 {
                             overlap.fetch_add(1, Ordering::Relaxed);
                         }
@@ -24343,7 +24302,7 @@ mod graphics_queue_lock_tests {
             }));
         }
 
-        // Thread 3 runs on COMPUTE and must not contend on graphics_queue_lock even while held.
+        // Thread 3 runs on COMPUTE and must not contend for a graphics turn even while held.
         let compute_done = Arc::new(AtomicUsize::new(0));
         {
             let lock = Arc::clone(&lock);
@@ -24352,7 +24311,7 @@ mod graphics_queue_lock_tests {
             handles.push(std::thread::spawn(move || {
                 start.wait();
                 for _ in 0..2000 {
-                    with_graphics_lock_for(&lock, crate::queues::COMPUTE, || {
+                    with_graphics_turn(&lock, crate::queues::COMPUTE, || {
                         compute_done.fetch_add(1, Ordering::Relaxed);
                     });
                 }
