@@ -1190,7 +1190,7 @@ fn decode_rejects_corrupt_truncated_trailing_and_out_of_range_inputs() {
 
     // 2. Wrong magic.
     let mut bad_magic = encoded.clone();
-    bad_magic[..4].copy_from_slice(b"VSH2");
+    bad_magic[..4].copy_from_slice(b"VSH1");
     assert_eq!(decode(&bad_magic), None);
 
     // 3. Invalid stage (8 and u32::MAX).
@@ -1290,10 +1290,10 @@ fn decode_rejects_corrupt_truncated_trailing_and_out_of_range_inputs() {
     assert_eq!(decode(&bad_sv_slot), None);
 
     // 8. Huge count `u32::MAX` across every length-prefixed list/vector in the
-    // 64-byte minimal encoding must fail fast without panic or OOM.
+    // 104-byte minimal encoding must fail fast without panic or OOM.
     let minimal_bytes = encode(&minimal_shader());
-    assert_eq!(minimal_bytes.len(), 64);
-    for count_offset in [8usize, 12, 16, 20, 24, 28, 32, 36, 40, 56, 60] {
+    assert_eq!(minimal_bytes.len(), 104);
+    for count_offset in [8usize, 12, 16, 20, 24, 28, 32, 36, 40, 56, 60, 100] {
         let mut huge = minimal_bytes.clone();
         huge[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert_eq!(
@@ -1338,7 +1338,7 @@ fn corrupt_on_disk_entry_self_heals_and_re_caches() {
     let entry_path = &files[0];
 
     let corruptions: [(&str, fn(&mut Vec<u8>)); 3] = [
-        ("wrong magic", |bytes| bytes[..4].copy_from_slice(b"VSH2")),
+        ("wrong magic", |bytes| bytes[..4].copy_from_slice(b"VSH1")),
         ("truncated", |bytes| bytes.truncate(10)),
         ("trailing byte", |bytes| bytes.push(0xEE)),
     ];
@@ -1476,19 +1476,36 @@ fn page_boundary_shader_cache_replays_dispatch() {
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
     let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+    let lookup = |cache: &Cache, container: &[u8], translate_fn: fn(&[u8]) -> Result<HostShader, String>| {
         let build = build();
-        cached(
+        let c = Container::parse(container).unwrap();
+        let h = emit::container_hash(&c);
+        cached_with(
             cache,
             "shader.dxil",
             build,
             emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
+            emit::differs_by_diagnostics_hash(h),
+            &c,
+            h,
             container,
-            translate,
+            || {
+                let shader = translate_fn(container)?;
+                let meta = NativeMeta {
+                    used: Vec::new(),
+                    stores: false,
+                    stores_by_address: false,
+                    stores_images: false,
+                    threads: None,
+                    depth_first: false,
+                    diag: None,
+                };
+                let facts = emit::ProgramFacts::from_bits(0).expect("no facts");
+                Ok((shader, meta, None, facts, emit::rules_for_with_code(&c, h, None, facts)))
+            },
         )
         .expect("load shader translation")
+        .0
     };
 
     let before = counts();
@@ -1497,6 +1514,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
 
+    cache.wait_for_writes_for_test();
     let cache = Cache::open(&dir).expect("reopen populated shader cache");
     page_boundary::resident_boundary_load(&host, |container| {
         lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
@@ -1620,4 +1638,363 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
+}
+
+#[allow(dead_code)]
+#[path = "../../../larp-shader/tests/page_boundaries/page_boundary_input.rs"]
+mod test_input;
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "larp-vsh2-{tag}-{}-{nonce}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn corrupt_xbch_container(unpacked: u64) -> Vec<u8> {
+    let write_u32 = |buf: &mut [u8], at: usize, v: u32| {
+        buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    const DXIL_PART: usize = 36;
+    const PART_DATA: usize = DXIL_PART + 8;
+    const XDAT: usize = PART_DATA + 24;
+    const NATIVE_BLOB: usize = XDAT + 24;
+    let junk_zlib = [0xFFu8; 16];
+    let mut c = vec![0u8; NATIVE_BLOB];
+    c[..4].copy_from_slice(b"DXBC");
+    write_u32(&mut c, 20, 1);
+    write_u32(&mut c, 28, 1);
+    write_u32(&mut c, 32, DXIL_PART as u32);
+    c[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+    write_u32(&mut c, PART_DATA, 0x50066);
+    c[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+    write_u32(&mut c, PART_DATA + 12, 0x106);
+    c[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+    write_u32(&mut c, XDAT + 4, 1);
+    write_u32(&mut c, XDAT + 8, 0x24);
+    write_u32(&mut c, XDAT + 12, 0x0d);
+    write_u32(&mut c, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+    write_u32(&mut c, XDAT + 20, (24 + junk_zlib.len()) as u32);
+    c.extend(b"XBCH");
+    c.extend(3_u32.to_le_bytes());
+    c.extend((junk_zlib.len() as u64).to_le_bytes());
+    c.extend(unpacked.to_le_bytes());
+    c.extend_from_slice(&junk_zlib);
+    let size = c.len().next_multiple_of(4);
+    c.resize(size, 0);
+    write_u32(&mut c, 24, size as u32);
+    write_u32(&mut c, DXIL_PART + 4, (size - PART_DATA) as u32);
+    write_u32(&mut c, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+    c
+}
+
+fn sample_shader_and_meta() -> (HostShader, NativeMeta) {
+    let shader = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![1, 2, 3, 4, 5],
+        user_data: vec![
+            UserData { index: 0, slot: 1, root: RootType::Constants, dword: 2 },
+            UserData { index: 3, slot: 2, root: RootType::Other(7), dword: 0 },
+        ],
+        samplers: vec![[1, 2, 3, 4]],
+        static_samplers: vec![StaticSampler::from_words([0x1122_3344, 0x5566_7788, 0, 0])],
+        root_cbvs: vec![0, 2],
+        root_srvs: vec![1],
+        root_uavs: vec![3],
+        root_indexed_views: vec![RootIndexedView {
+            table_slot: 1,
+            constant_slot: 0,
+            constant_dword: 4,
+            byte_offset: 32,
+            shift: 5,
+        }],
+        half_views: vec![(2, 8)],
+        half_accesses: 3,
+        lds_meetings: [4, 2],
+        constant_reads: vec![(0, 1, 64, 1)],
+        slot_views: vec![(1, 0), (2, u32::MAX)],
+    };
+    let meta = NativeMeta {
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 0,
+                stride: 16,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Other(9),
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                lower_bound: 3,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 5,
+            },
+        ],
+        stores: true,
+        stores_by_address: false,
+        stores_images: true,
+        threads: Some([8, 8, 1]),
+        depth_first: true,
+        diag: Some((7, [1, 2, 3])),
+    };
+    (shader, meta)
+}
+
+#[test]
+fn vsh2_encode_decode_round_trips_all_fields() {
+    let _guard = lock_cached();
+    let (shader, meta) = sample_shader_and_meta();
+    let code_key = Some((704, 0x38bf_6bf8_a176_2414));
+    let rules = [0x5Au8; 32];
+    let facts = emit::ProgramFacts::from_bits(0b1_0101).expect("valid facts");
+    let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
+    assert_eq!(&encoded[..4], b"VSH2");
+
+    let decoded = decode_entry(&encoded).expect("valid VSH2 must decode");
+    assert_eq!(decoded.shader, shader);
+    assert_eq!(decoded.meta, meta);
+    assert_eq!(decoded.code_key, code_key);
+    assert_eq!(decoded.facts, facts);
+    assert_eq!(decoded.rules, rules);
+
+    // Corruptions / older headers must be rejected cleanly.
+    let mut bad_magic = encoded.clone();
+    bad_magic[3] = b'1';
+    assert!(decode_entry(&bad_magic).is_none());
+    assert!(decode_entry(&encoded[..encoded.len() - 1]).is_none());
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(decode_entry(&trailing).is_none());
+}
+
+#[test]
+fn vsh2_warm_hit_skips_decompression_and_isa_decode() {
+    let _guard = lock_cached();
+    let dir = ScratchDir::new("warm-hit");
+    let cache = Cache::open(&dir.0).unwrap();
+
+    // 1) Real compute container with s_endpgm: cold miss -> flush -> warm hit without calling translate.
+    let container = test_input::boundary_container(&[0xBF81_0000], 4, 0, [8, 8, 1]);
+    let c = Container::parse(&container).unwrap();
+    let h = emit::container_hash(&c);
+    let b = [0x11u8; 32];
+
+    let before = counts();
+    let (shader1, meta1) = cached_with(
+        &cache,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || translate_cold(&c, h, false, false),
+    )
+    .unwrap();
+    assert_eq!(counts().1, before.1 + 1);
+    assert_eq!(meta1.threads, Some([8, 8, 1]));
+    assert!(!meta1.stores);
+
+    cache.wait_for_writes_for_test();
+    let reopened = Cache::open(&dir.0).unwrap();
+    let (shader2, meta2) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || panic!("warm hit must not invoke translate"),
+    )
+    .unwrap();
+    assert_eq!(counts().0, before.0 + 1);
+    assert_eq!(shader2, shader1);
+    assert_eq!(meta2, meta1);
+
+    // 2) Corrupt-XBCH container with unpacked = 16384 >= 704: any zlib_rs or gfx10::decode call would fail.
+    let corrupt = corrupt_xbch_container(16384);
+    let cc = Container::parse(&corrupt).unwrap();
+    let ch = emit::container_hash(&cc);
+    let ck = Some((2048u32, 0xCAFE_BABEu64));
+    let facts = emit::ProgramFacts::from_bits(0).expect("no facts");
+    let expected_rules = emit::rules_for_with_code(&cc, ch, ck, facts);
+    let (sample_shader, sample_meta) = sample_shader_and_meta();
+    let vsh2 = encode_entry(&sample_shader, &sample_meta, ck, facts, &expected_rules);
+
+    let key = CacheKey::from_parts(
+        &KeyConverter { id: "shader.dxil" },
+        &[&b, &[1u8], &[0u8], &emit::static_rules_for(&cc, ch), &corrupt],
+    );
+    let path = reopened.path_for(&key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &vsh2).unwrap();
+
+    let (warm_shader, warm_meta) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &cc,
+        ch,
+        &corrupt,
+        || panic!("warm VSH2 hit touched XBCH or translate"),
+    )
+    .unwrap();
+    assert_eq!(warm_shader, sample_shader);
+    assert_eq!(warm_meta, sample_meta);
+
+    // 3) Stale stored rules digest invalidates the entry even on warm path.
+    let stale = encode_entry(&sample_shader, &sample_meta, ck, facts, &[0x99u8; 32]);
+    std::fs::write(&path, &stale).unwrap();
+    let translated = AtomicUsize::new(0);
+    let (updated_shader, _) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &cc,
+        ch,
+        &corrupt,
+        || {
+            translated.fetch_add(1, Ordering::Relaxed);
+            Ok((sample_shader.clone(), sample_meta.clone(), ck, facts, expected_rules))
+        },
+    )
+    .unwrap();
+    assert_eq!(translated.load(Ordering::Relaxed), 1);
+    assert_eq!(updated_shader, sample_shader);
+    reopened.wait_for_writes_for_test();
+}
+
+#[test]
+fn vsh2_cold_miss_returns_in_memory_and_persists_in_background() {
+    let _guard = lock_cached();
+    let dir = ScratchDir::new("cold-async");
+    let cache = Cache::open(&dir.0).unwrap();
+    let container = test_input::boundary_container(&[0xBF81_0000], 2, 0, [4, 4, 1]);
+    let c = Container::parse(&container).unwrap();
+    let h = emit::container_hash(&c);
+    let b = [0x22u8; 32];
+    let static_rules = emit::static_rules_for(&c, h);
+    let key = CacheKey::from_parts(
+        &KeyConverter { id: "shader.dxil" },
+        &[&b, &[1u8], &[0u8], &static_rules, &container],
+    );
+    let path = cache.path_for(&key);
+
+    let (shader, meta) = cached_with(
+        &cache,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || translate_cold(&c, h, false, false),
+    )
+    .unwrap();
+    assert_eq!(meta.threads, Some([4, 4, 1]));
+
+    // Second lookup immediately succeeds without re-translating (pending map or disk).
+    let (shader2, meta2) = cached_with(
+        &cache,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || panic!("must be served from pending memory or disk"),
+    )
+    .unwrap();
+    assert_eq!(shader2, shader);
+    assert_eq!(meta2, meta);
+
+    cache.wait_for_writes_for_test();
+    assert!(path.is_file(), "background writer must persist VSH2 file on flush");
+    let disk_entry = decode_entry(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(disk_entry.shader, shader);
+    assert_eq!(disk_entry.meta, meta);
+}
+
+fn empty_meta() -> NativeMeta {
+    NativeMeta {
+        used: Vec::new(),
+        stores: false,
+        stores_by_address: false,
+        stores_images: false,
+        threads: None,
+        depth_first: false,
+        diag: None,
+    }
+}
+
+fn encode(shader: &HostShader) -> Vec<u8> {
+    encode_entry(shader, &empty_meta(), None, emit::ProgramFacts::from_bits(0).unwrap(), &[0; 32])
+}
+
+fn decode(bytes: &[u8]) -> Option<HostShader> {
+    decode_entry(bytes).map(|entry| entry.shader)
+}
+
+// Inject static rule digests for synthetic containers. The VSH2 tests above
+// exercise dynamic rule validation with real container headers.
+#[allow(clippy::too_many_arguments)]
+fn cached(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+) -> Result<HostShader, String> {
+    let mut translated = false;
+    let result = cached_entry(
+        cache, id, build, wave32, diagnostics, rules, container,
+        |_| *rules,
+        || {
+            let shader = translate(container)?;
+            translated = true;
+            Ok((shader, empty_meta(), None, emit::ProgramFacts::from_bits(0).unwrap(), *rules))
+        },
+    );
+    // These tests inspect files or reopen the cache immediately after each call.
+    if translated {
+        cache.wait_for_writes_for_test();
+    }
+    result.map(|(shader, _)| shader)
 }
