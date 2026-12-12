@@ -150,9 +150,9 @@ run_phase hang
 test "$status" -eq 1
 test "$(grep -c '^rad clone ' "$CALLS")" -eq 10
 test "$(grep -c '^rad node start' "$CALLS")" -eq 2
-test "$(( $(cat "$CLOCK") - 1000 ))" -le 595
+test "$(( $(cat "$CLOCK") - 1000 ))" -le 570
 grep -q 'clone phase exit 1' "$scratch/hang.out"
-echo 'PASS: slow seeds cannot outlive the 595-second phase wrapper'
+echo 'PASS: slow seeds cannot outlive the 570-second shared phase budget'
 
 # The outer timeout is reported and the node is still stopped by the EXIT trap.
 run_phase timeout
