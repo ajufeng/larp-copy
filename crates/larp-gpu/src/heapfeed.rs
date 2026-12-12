@@ -578,6 +578,11 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the copies queued since they last went to the copy queue.
 static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+pub(crate) fn queued_bytes() -> u64 {
+    QUEUED_BYTES.load(Ordering::Relaxed)
+}
+
 /// Queued bytes from which an announcement sends them to the copy queue
 /// at once, ahead of the next submission (`crate::host::heap_early`). The
 /// card's link to the PC moves some 6 GB/s at best (PCIe 3.0 x8 on a
