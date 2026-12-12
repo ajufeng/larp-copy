@@ -2281,8 +2281,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         }
         break (guard, held);
     };
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     QUEUED_BYTES.store(0, Ordering::Relaxed);
+    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     let out = if guard.queued.is_empty() {
         None
     } else {
