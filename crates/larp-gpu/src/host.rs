@@ -9968,7 +9968,7 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            drained.uploads.into_iter().filter_map(|upload| upload.into_buffer().map(|(buffer, _)| buffer)),
         );
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
