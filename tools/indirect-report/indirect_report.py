@@ -14,7 +14,7 @@ from typing import Any
 OP_RE = re.compile(r"^op (?P<op>\d+) stage (?P<stage>.*)$")
 VIEW_RE = re.compile(
     r"^\s{2}indirect arguments (?P<address>0x[0-9a-fA-F]+) "
-    r"(?P<length>\d+) bytes(?: \((?P<note>.*?)\))?(?: (?P<host_status>host .+))?$"
+    r"(?P<length>\d+) bytes(?P<tail>.*)$"
 )
 RECORDS_RE = re.compile(r"(?P<count>\d+) record\(s\) of (?P<stride>\d+) bytes")
 KIND_RE = re.compile(r"\bkind\s+(\d+)\b")
@@ -42,6 +42,7 @@ class IndirectRecord:
     note: str
     host_status: str
     host_reason: str | None
+    title_status: str
     title_words: list[int] | None
     host_words: list[int] | None
 
@@ -59,7 +60,9 @@ class IndirectRecord:
 
 
 def words_from_line(line: str, prefix: str) -> list[int] | None:
-    text = line.lstrip().rstrip("\r\n")
+    text = line.strip()
+    if text == prefix.rstrip():
+        return []
     if not text.startswith(prefix):
         return None
     tokens = text[len(prefix) :].split()
@@ -119,17 +122,59 @@ def decode_records(
     ]
 
 
-def _parse_host_status(text: str) -> tuple[str, str | None]:
-    if ": same" in text:
-        if "host cut at the end" in text:
-            return "same-truncated", "host copy is shorter than title data"
-        return "same", None
-    if ": DIFFERS" in text:
-        return "differs", None
+def split_view_tail(tail: str) -> tuple[str, str]:
+    """Split the balanced note parentheses from the same-line host status."""
+    tail = tail.strip()
+    if not tail.startswith("("):
+        return "", tail
+
+    depth = 0
+    for index, character in enumerate(tail):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return tail[1:index], tail[index + 1 :].strip()
+
+    # Malformed note: retain its contents for diagnostics rather than dropping the view.
+    return tail[1:].strip(), ""
+
+
+def parse_host_tail(value: str) -> tuple[str, str | None, str]:
+    text = value.strip()
+    if not text:
+        return "unknown", None, "unknown"
+
+    title_status = (
+        "unreadable"
+        if "; title unreadable" in text
+        else "read"
+        if "; title read" in text
+        else "unknown"
+    )
+
     if text.startswith("host not read:"):
-        reason = text.split("host not read:", 1)[1].split("; title", 1)[0].strip()
-        return "not-read", reason
-    return "unknown", None
+        reason = text[len("host not read:") :].split("; title", 1)[0].strip()
+        return "not-read", reason or None, title_status
+
+    if text.startswith("host "):
+        if ": same" in text:
+            truncated = "host cut at the end" in text
+            return (
+                "same-truncated" if truncated else "same",
+                "host copy is shorter than title data" if truncated else None,
+                "read",
+            )
+        if ": DIFFERS" in text:
+            return "differs", None, "read"
+        if title_status == "unreadable":
+            return "read", None, title_status
+        if title_status == "read":
+            return "read", None, title_status
+        return "read", None, "unknown"
+
+    return "unknown", None, title_status
 
 
 def parse_view_block(
@@ -140,7 +185,7 @@ def parse_view_block(
     shader: str,
     match: re.Match[str],
 ) -> IndirectRecord:
-    note = match.group("note") or ""
+    note, host_tail = split_view_tail(match.group("tail"))
     address = int(match.group("address"), 16)
     length = int(match.group("length"))
 
@@ -150,25 +195,39 @@ def parse_view_block(
     count = int(records_match.group("count")) if records_match else None
     stride = int(records_match.group("stride")) if records_match else None
 
-    host_status, host_reason = _parse_host_status(match.group("host_status") or "")
+    host_status, host_reason, title_status = parse_host_tail(host_tail)
     title_words: list[int] | None = None
     host_words: list[int] | None = None
 
-    for line in lines[start + 1 : min(start + 6, len(lines))]:
+    for line in lines[start + 1 : min(start + 8, len(lines))]:
         if OP_RE.match(line) or VIEW_RE.match(line):
             break
-        if line.startswith(" host ") and host_status == "unknown":
-            host_status, host_reason = _parse_host_status(line.strip())
-        elif line.startswith("    both "):
+
+        # Older hand-written reports put this status on a separate line.
+        if line.startswith(" host ") or line.startswith("host "):
+            if not host_tail:
+                host_status, host_reason, parsed_title_status = parse_host_tail(line.strip())
+                if parsed_title_status != "unknown":
+                    title_status = parsed_title_status
+        elif line.startswith("    both"):
             both = words_from_line(line, "both ")
             if both is not None:
                 title_words = both
-                if host_status != "same-truncated":
+                title_status = "read"
+                if host_status == "same":
                     host_words = both
-        elif line.startswith("    title "):
+                elif host_status == "unknown":
+                    # The producer emits "both" only when the two copies match.
+                    host_status = "same"
+                    host_words = both
+                # For same-truncated, "both" contains title bytes only.
+        elif line.startswith("    title"):
             title_words = words_from_line(line, "title ")
-        elif line.startswith("    host "):
+            title_status = "read"
+        elif line.startswith("    host"):
             host_words = words_from_line(line, "host ")
+            if host_status == "unknown":
+                host_status = "read"
 
     return IndirectRecord(
         frame=frame,
@@ -182,9 +241,11 @@ def parse_view_block(
         note=note,
         host_status=host_status,
         host_reason=host_reason,
+        title_status=title_status,
         title_words=title_words,
         host_words=host_words,
     )
+
 
 def parse_bytes_file(path: Path) -> list[IndirectRecord]:
     frame_match = FRAME_RE.match(path.name)
@@ -257,7 +318,7 @@ def render_text(records: list[IndirectRecord]) -> str:
         lines.append(
             f"  buffer={record.address:#x} length={record.length} "
             f"kind={report['kind_name']} count={record.count} stride={record.stride} "
-            f"host={record.host_status}"
+            f"title={record.title_status} host={record.host_status}"
         )
         if record.host_reason:
             lines.append(f"  host reason: {record.host_reason}")
@@ -266,10 +327,7 @@ def render_text(records: list[IndirectRecord]) -> str:
             ("host", report["host_records"]),
         ):
             if decoded is None:
-                if label == "title" and record.title_words is None:
-                    lines.append("  title: unreadable")
-                elif label == "host" and record.host_words is None:
-                    lines.append("  host: unavailable")
+                lines.append(f"  {label}: unavailable")
                 continue
             for index, values in enumerate(decoded):
                 rendered = ", ".join(f"{key}={value}" for key, value in values.items())
@@ -296,8 +354,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if not records:
-        print("indirect-report: no matching indirect-argument views found", file=sys.stderr)
-        return 1
+        if args.json:
+            print("[]")
+        else:
+            print("No matching indirect-argument views found.")
+        return 0
 
     if args.json:
         print(json.dumps([record.as_report() for record in records], indent=2))
