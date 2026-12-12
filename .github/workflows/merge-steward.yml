@@ -14,6 +14,10 @@ name: Merge Steward
 # 3. A PR whose merge state is CLEAN (approved, code owner, checks green,
 #    threads resolved) is added to the merge queue.
 #
+# A person's hold wins: PRs labelled `merge-hold`, or taken out of the queue by a
+# person or for failed checks with no new commit since, are skipped. Conflicting
+# PRs and PRs whose merge state GitHub has not computed yet are skipped too.
+#
 # It never approves a review, never bypasses a rule, and leaves alone any PR that
 # changes .github/ (those stay with a person). Merging is still done by the
 # queue, with the queue's own CI.
@@ -109,10 +113,13 @@ jobs:
             for (const p of closed.repository.pullRequests.nodes) {
               const last = p.timelineItems.nodes[0];
               if (!last || last.__typename !== 'ClosedEvent' || !last.actor || !BOT.test(last.actor.login)) continue;
+              // A reopen starts CI, so it counts against the same cap.
+              if (starts >= maxStarts) { note(p.number, 'left closed by an earlier run: reopen on the next run'); continue; }
               if (!dry) {
                 try { await github.rest.pulls.update({ owner, repo, pull_number: p.number, state: 'open' }); }
                 catch (e) { note(p.number, `left closed by an earlier run, reopen failed: ${e.message}`); continue; }
               }
+              starts++;
               note(p.number, dry ? 'would reopen (left closed by an earlier run)' : 'reopened (left closed by an earlier run)');
             }
 
@@ -121,8 +128,11 @@ jobs:
                 pullRequests(states:OPEN,baseRefName:"main",first:40,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
                   pageInfo{hasNextPage endCursor}
                   nodes{
-                    id number isDraft reviewDecision mergeStateStatus isInMergeQueue headRefOid updatedAt
+                    id number isDraft reviewDecision mergeable mergeStateStatus isInMergeQueue headRefOid updatedAt
                     files(first:100){totalCount nodes{path}}
+                    labels(first:30){nodes{name}}
+                    commits(last:1){nodes{commit{committedDate}}}
+                    timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{createdAt reason actor{login}}}}
                     latestOpinionatedReviews(first:100){pageInfo{hasNextPage} nodes{state authorCanPushToRepository commit{oid}}}
                   }
                 }
@@ -143,7 +153,20 @@ jobs:
             for (const p of approved) {
               const n = p.number;
               if (p.isInMergeQueue) continue;
-              if (p.mergeStateStatus === 'DIRTY') { note(n, 'conflicts with main: needs a rebase'); continue; }
+              if (p.mergeable === 'CONFLICTING' || p.mergeStateStatus === 'DIRTY') { note(n, 'conflicts with main: needs main merged in'); continue; }
+              // GitHub has not computed the merge state yet: decide on a later run.
+              if (p.mergeable === 'UNKNOWN' || p.mergeStateStatus === 'UNKNOWN') { note(n, 'merge state not computed yet: next run'); continue; }
+              // A person's hold wins: a `merge-hold` label, or a removal from the queue by a
+              // person or for failed checks with no new commit since. Only a timeout
+              // (`checks_timed_out`, runners busy) is re-queued without a new commit.
+              if (p.labels.nodes.some(l => l.name === 'merge-hold')) { note(n, 'merge-hold label: left for a person'); continue; }
+              const removed = p.timelineItems.nodes[0];
+              const headAt = Date.parse(p.commits.nodes[0]?.commit?.committedDate || 0);
+              if (removed && removed.reason !== 'checks_timed_out' && Date.parse(removed.createdAt) > headAt) {
+                const who = removed.actor ? removed.actor.login : 'unknown';
+                note(n, `removed from the queue (${removed.reason || 'by hand'}, ${who}) with no new commit since: left for a person`);
+                continue;
+              }
               const files = p.files.nodes.map(f => f.path);
               if (p.files.totalCount > files.length || files.some(f => f.startsWith('.github/'))) {
                 note(n, 'changes .github/ (or too many files to check): left for a person');
@@ -159,7 +182,9 @@ jobs:
               if (p.mergeStateStatus === 'CLEAN') {
                 if (!dry) {
                   try {
-                    await github.graphql(`mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position}}}`, { id: p.id });
+                    // expectedHeadOid: only the head whose approval and checks were read here.
+                    await github.graphql(`mutation($id:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){mergeQueueEntry{position}}}`,
+                      { id: p.id, head: p.headRefOid });
                   } catch (e) { note(n, `could not queue: ${e.message}`); continue; }
                 }
                 note(n, dry ? 'would queue' : 'queued');
@@ -194,14 +219,17 @@ jobs:
                 }
                 if (starts >= maxStarts) { note(n, 'no CI run: next run'); continue; }
                 if (!dry) {
+                  // Close first: the marker records an attempt only once a close happened.
+                  // A PR left closed is reopened by the recovery loop above on the next run.
+                  try { await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'closed' }); }
+                  catch (e) { note(n, `could not close to start CI: ${e.message}`); continue; }
                   try {
                     await github.rest.issues.createComment({ owner, repo, issue_number: n, body:
                       `<!-- ${MARK}${p.headRefOid} -->\nThis PR is approved, but CI never ran on \`${p.headRefOid.slice(0, 8)}\`. ` +
-                      'Closing and reopening it once to start CI (merge steward).' });
-                    await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'closed' });
-                  } catch (e) { note(n, `could not close to start CI: ${e.message}`); continue; }
+                      'Closed and reopened once to start CI (merge steward).' });
+                  } catch (e) { note(n, `marker comment failed: ${e.message}`); }
                   try { await github.rest.pulls.update({ owner, repo, pull_number: n, state: 'open' }); }
-                  catch (e) { note(n, `closed, reopen failed (next run retries): ${e.message}`); starts++; continue; }
+                  catch (e) { note(n, `closed, reopen failed (next run reopens it): ${e.message}`); starts++; continue; }
                 }
                 starts++;
                 note(n, dry ? 'would close and reopen to start CI' : 'closed and reopened to start CI');
