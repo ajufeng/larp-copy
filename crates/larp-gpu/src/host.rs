@@ -1205,7 +1205,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -1221,7 +1222,7 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -1234,6 +1235,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
 }
 
@@ -2805,16 +2808,42 @@ type EarlyBuffers = (u64, Vec<ID3D12Resource>);
 static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
 
 fn release_early(host: &Host) {
-    let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
-    if held.is_empty() {
-        return;
-    }
-    // SAFETY: query only, with the host fence alive.
+    // SAFETY: query only, with the host fence alive. A later append can
+    // safely wait for the next sweep if this snapshot misses it.
     let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let ready = held.partition_point(|(at, _)| *at <= completed);
     let expired: Vec<_> = held.drain(..ready).collect();
     drop(held);
     drop(expired);
+}
+
+// Only registration and the periodic report touch the shared list.
+#[derive(Default)]
+struct EarlySkips {
+    busy: std::sync::atomic::AtomicU64,
+    live: std::sync::atomic::AtomicU64,
+}
+
+static EARLY_SKIPS: Mutex<Vec<std::sync::Arc<EarlySkips>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static EARLY_FEED_SKIPS: std::sync::Arc<EarlySkips> = {
+        let counts = std::sync::Arc::new(EarlySkips::default());
+        EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).push(counts.clone());
+        counts
+    };
+}
+
+fn take_early_skips() -> [u64; 2] {
+    let mut total = [0; 2];
+    EARLY_SKIPS.lock().unwrap_or_else(|e| e.into_inner()).retain(|counts| {
+        let active = std::sync::Arc::strong_count(counts) > 1;
+        total[0] += counts.busy.swap(0, Ordering::Relaxed);
+        total[1] += counts.live.swap(0, Ordering::Relaxed);
+        active
+    });
+    total
 }
 
 pub(crate) fn heap_early() {
@@ -2828,11 +2857,15 @@ impl Host {
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
-        let Ok(_lock) = self.submitted.try_lock() else { return };
+        let Ok(_lock) = self.submitted.try_lock() else {
+            EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
+            return;
+        };
         // The copy queue waiting for graphics here can form a cycle. Leave
         // writes staged until normal submission if any older reader is live.
         let prior = started();
         if prior > finished() {
+            EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
         let number = prior + 1;
@@ -2888,8 +2921,21 @@ fn check_feed_debug_layer(h: &Host) {
 #[test]
 #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
 fn written_triggers_early_feed_at_512_kib() {
+    alone_in_process::alone(
+        module_path!(),
+        "written_triggers_early_feed_at_512_kib",
+        &[],
+        written_triggers_early_feed_at_512_kib_body,
+    );
+}
+
+#[cfg(test)]
+fn written_triggers_early_feed_at_512_kib_body() {
     use crate::heapfeed::{self, Event};
-    let h = host().unwrap();
+    let Some(h) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
     // The global fed heap retains the address for the rest of the process.
     let bytes = vec![0x5a; 512 << 10].leak();
     let start = bytes.as_ptr() as usize;
@@ -2924,7 +2970,20 @@ fn written_triggers_early_feed_at_512_kib() {
 #[test]
 #[ignore = "requires a D3D12 adapter, run in isolation"]
 fn early_feed_versions_survive_a_delayed_graphics_read() {
-    let h = host().unwrap();
+    alone_in_process::alone(
+        module_path!(),
+        "early_feed_versions_survive_a_delayed_graphics_read",
+        &[],
+        early_feed_versions_survive_a_delayed_graphics_read_body,
+    );
+}
+
+#[cfg(test)]
+fn early_feed_versions_survive_a_delayed_graphics_read_body() {
+    let Some(h) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
     let queue = crate::queues::GRAPHICS;
     let size = crate::heapfeed::EARLY_BYTES;
     let dst = h.uav_buffer(Pool::FedHeap, size).unwrap();
@@ -2943,6 +3002,7 @@ fn early_feed_versions_survive_a_delayed_graphics_read() {
         let _busy = h.submitted.lock().unwrap();
         h.try_feed_early(|_| panic!("must not drain while locked"));
     }
+    assert_eq!(take_early_skips(), [1, 0]);
     let mut reads = Vec::new();
     for version in 1..=2 {
         let prev = h.copy_sent.load(Ordering::Acquire);
@@ -2986,8 +3046,19 @@ fn early_feed_versions_survive_a_delayed_graphics_read() {
             read.Unmap(0, None);
         }
     }
+    assert_eq!(take_early_skips(), [0, 2]);
     release_early(h);
     check_feed_debug_layer(h);
+}
+
+#[cfg(test)]
+#[test]
+fn early_feed_skips_without_host() {
+    alone_in_process::alone(module_path!(), "early_feed_skips_without_host", &[], || {
+        assert!(HOST.set(None).is_ok());
+        written_triggers_early_feed_at_512_kib_body();
+        early_feed_versions_survive_a_delayed_graphics_read_body();
+    });
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
@@ -16937,7 +17008,7 @@ mod alone_in_process {
     pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
         let path = module.split_once("::").map_or(module, |(_, rest)| rest);
         let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
             .env(MARKER, name)
             .envs(envs.iter().copied())
             .output()
@@ -16947,6 +17018,9 @@ mod alone_in_process {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        if said.contains("skipped: no host GPU here") {
+            eprintln!("skipped: no host GPU here");
+        }
         // One test run: a name that matches none passes with 0.
         assert!(out.status.success() && said.contains("1 passed;"), "{said}");
     }
