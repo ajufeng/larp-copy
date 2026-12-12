@@ -55,7 +55,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
-   Keep your checkout path ASCII-only (for example, `/home/you/larp`). Some cross-build and packaging steps pass the path to Windows-target tools that may mishandle non-ASCII bytes; the resulting error can name a build step instead of the path. If a build fails from a non-ASCII checkout path, move the checkout to an ASCII-only location and retry.
+   If you encounter a build failure with a checkout path containing non-ASCII characters, you can try moving the checkout to an ASCII-only location (for example, `/home/you/larp`) and retrying. This is an unverified workaround from a user report; the affected tool and failing build step have not been identified.
 
 2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
 
