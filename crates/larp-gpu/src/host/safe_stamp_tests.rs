@@ -582,7 +582,11 @@ mod mock_host {
             let mut s = obj.data.lock().unwrap_or_else(|e| e.into_inner());
             let locked = s.is_submitted_locked();
             s.ops.push(QueueOp::Signal(fence as usize, value, registering_count() > 0, STARTED.load(Ordering::SeqCst), locked));
-            (s.fences.contains(&(fence as usize)), s.defer_signal, s.fail_signal_fence == Some(fence as usize))
+            let fail_once = s.fail_signal_fence == Some(fence as usize);
+            if fail_once {
+                s.fail_signal_fence = None;
+            }
+            (s.fences.contains(&(fence as usize)), s.defer_signal, fail_once)
         };
         if fail_this {
             return E_FAIL;
@@ -1029,13 +1033,31 @@ fn run_own_signal_failure_and_cast_failure_guard_safety() {
             pause.allow_proceed();
             handle.join().expect("run_own thread")
         });
-        assert!(res.is_err());
+        // A completed caller fence covers a failed host mark. Propagate
+        // only the caller's own Signal failure, as run_own did before.
+        assert_eq!(res.is_ok(), fail_host_graphics);
+        assert_eq!(host.run_own_fence.load(Ordering::Acquire), if fail_host_graphics { 0 } else { 1 });
         assert_window_idle();
         assert_eq!(STARTED.load(Ordering::SeqCst), base);
         assert_buries_at(&deferred, base, base + 1, "post-ExecuteCommandLists Signal failure");
         assert_eq!(retired_waiting(), 0);
         host.assert_no_unexpected_calls();
     }
+}
+
+#[test]
+fn run_own_retries_host_mark_when_caller_fence_is_pending() {
+    let _state = StateGuard::enter(80, 80);
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    host.set_graphics_defer_signal(true);
+    host.set_fail_signal_fence(Some(host.fences[crate::queues::GRAPHICS].as_raw() as usize));
+    host.run_own(&list, &caller, 1).unwrap();
+    assert_eq!(host.run_own_fence.load(Ordering::Acquire), 2);
+    assert_eq!(host.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire), 2);
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
 }
 
 #[test]

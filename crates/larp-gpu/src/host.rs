@@ -11914,13 +11914,28 @@ impl Host {
             queue.ExecuteCommandLists(&[Some(cmd)]);
             queue.Signal(fence, value)
         });
-        let mark = self.signal(&mut submitted, crate::queues::GRAPHICS);
-        if let Ok(m) = &mark {
-            self.run_own_fence.store(*m, Ordering::Release);
+        let graphics = crate::queues::GRAPHICS;
+        match self.signal(&mut submitted, graphics) {
+            Ok(mark) => self.run_own_fence.store(mark, Ordering::Release),
+            Err(error) => {
+                // The list ran. Returning an error for our extra mark would
+                // let the caller reuse its allocator as if nothing was sent.
+                // SAFETY: the caller keeps its fence live for this call.
+                let completed = unsafe { fence.GetCompletedValue() };
+                if signalled.is_err() || completed == u64::MAX || completed < value {
+                    // A later signal on the same queue covers this list too.
+                    // Without either proof, stop as in sends_signal: letting
+                    // compute land against the previous mark is unsafe.
+                    let mark = self.signal(&mut submitted, graphics).unwrap_or_else(|retry| {
+                        fail(format_args!("frame generation: graphics fence signal failed ({error}, retry: {retry})"))
+                    });
+                    self.run_own_fence.store(mark, Ordering::Release);
+                }
+                tracing::warn!(%error, "frame generation: recovered a failed host graphics signal");
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         active.finish_run_own();
-        mark?;
         signalled
     }
 
