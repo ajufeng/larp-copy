@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Correlate timestamped LARP log events with Windows memory-counter samples.
 
-Accepts the UTC CSV emitted by sample_memory.py or an English-counter PerfMon CSV.
+Accepts the UTC CSV emitted by sample_memory.py or an English/German-counter PerfMon CSV.
 PDH timestamps use the header's timezone bias; other naive timestamps require an explicit offset.
 Only timestamped diagnostic log lines are included by default.
 """
@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,15 +42,35 @@ METRIC_ALIASES = {
     "process_page_faults": ("process_page_faults", "pagefaultcount"),
     "disk_read_bytes_per_sec": ("disk_read_bytes_per_sec", "diskreadbytespersec"),
     "disk_read_latency_ms": ("disk_read_latency_ms", "diskreadlatencyms"),
-    "commit_used_bytes": ("commit_used_bytes", "committedbytes", "committotal"),
-    "commit_limit_bytes": ("commit_limit_bytes", "commitlimit"),
+    "commit_used_bytes": (
+        "commit_used_bytes",
+        "committedbytes",
+        "committotal",
+        "zugesichertebytes",
+    ),
+    "commit_limit_bytes": (
+        "commit_limit_bytes",
+        "commitlimit",
+        "zusagegrenze",
+    ),
     "physical_available_bytes": (
         "physical_available_bytes",
         "physicalavailablebytes",
         "availablembytes",
+        "verfugbaremb",
     ),
-    "pages_input_per_sec": ("pages_input_per_sec", "pagesinputpersec", "pagesinputsec"),
-    "page_reads_per_sec": ("page_reads_per_sec", "pagereadspersec", "pagereadssec"),
+    "pages_input_per_sec": (
+        "pages_input_per_sec",
+        "pagesinputpersec",
+        "pagesinputsec",
+        "seiteneingabes",
+    ),
+    "page_reads_per_sec": (
+        "page_reads_per_sec",
+        "pagereadspersec",
+        "pagereadssec",
+        "seitenlesevorganges",
+    ),
     "pagefile_usage_percent": (
         "pagefile_usage_percent",
         "pagingfiletotalusage",
@@ -59,7 +80,9 @@ METRIC_ALIASES = {
 
 
 def _normalize_column(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", value.casefold())
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    ascii_value = decomposed.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", ascii_value)
 
 
 def _counter_leaf(value: str) -> str:
@@ -192,7 +215,7 @@ def load_memory_samples(
     if not metric_columns:
         if pdh:
             raise ValueError(
-                "PDH CSV has no recognized English memory counters; "
+                "PDH CSV has no recognized English/German memory counters; "
                 "use sample_memory.py for language-independent capture"
             )
         raise ValueError("memory CSV has no recognized memory counters")
@@ -214,7 +237,7 @@ def load_memory_samples(
             if value is not None and not math.isfinite(value):
                 value = None
             if metric == "physical_available_bytes" and value is not None:
-                if counter_names[column] == "availablembytes":
+                if counter_names[column] in {"availablembytes", "verfugbaremb"}:
                     value *= 1024 * 1024
             sample[metric] = value
         used, limit = sample.get("commit_used_bytes"), sample.get("commit_limit_bytes")

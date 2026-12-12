@@ -60,8 +60,9 @@ The sampler also writes a .summary.json beside the CSV. The correlator redacts l
 before writing JSON and attaches only the nearest sample inside the requested time window.
 Missing counters and out-of-window samples remain null; they are never treated as zero.
 
-Standard PDH/PerfMon CSV input recognizes English counter names. Translated headers are not
-inferred; if no English counters match, the file is rejected with a collection hint. Use
-sample_memory.py on localized Windows for its stable, language-independent schema. PDH's
-recorded Windows timezone bias is honored; other CSVs with naive local timestamps require an
-explicit --timezone-offset such as +03:00.
+Standard PDH/PerfMon CSV input recognizes English counter names and the German names covered
+by the regression fixture. Other translated headers are not inferred; if no supported names
+match, the file is rejected with a collection hint. Use sample_memory.py on other localized
+Windows installations for its stable, language-independent schema. PDH's recorded Windows
+timezone bias is honored; other CSVs with naive local timestamps require an explicit
+--timezone-offset such as +03:00.

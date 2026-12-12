@@ -183,11 +183,36 @@ class PdhMetricMatchingTests(unittest.TestCase):
             ):
                 MODULE.load_memory_samples(path)
 
-    def test_localized_pdh_counters_fail_with_a_language_independent_collection_hint(self):
+    def test_german_pdh_csv_matches_localized_counters_and_timezone_bias(self):
         header = (
             '"(PDH-CSV 4.0) (Mitteleuropäische Zeit)(-60)",'
-            '"\\\\PC\\Arbeitsspeicher\\Zusagegrenze",'
-            '"\\\\PC\\Arbeitsspeicher\\Verfügbare MB"\n'
+            '"\\\\TEST-PC\\Memory\\Zugesicherte Bytes",'
+            '"\\\\TEST-PC\\Memory\\Zusagegrenze",'
+            '"\\\\TEST-PC\\Memory\\Verfügbare MB",'
+            '"\\\\TEST-PC\\Memory\\Seiteneingabe/s",'
+            '"\\\\TEST-PC\\Memory\\Seitenlesevorgänge/s"\n'
+        )
+        row = '"11/17/2026 09:00:00.000","123","456","512","7","9"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            samples = MODULE.load_memory_samples(self._write_pdh(directory, header, row))
+
+        sample = samples[0]
+        self.assertEqual(
+            sample["timestamp_utc"].isoformat(),
+            "2026-11-17T08:00:00+00:00",
+        )
+        self.assertEqual(sample["commit_used_bytes"], 123.0)
+        self.assertEqual(sample["commit_limit_bytes"], 456.0)
+        self.assertEqual(sample["commit_headroom_bytes"], 333.0)
+        self.assertEqual(sample["physical_available_bytes"], 512 * 1024 * 1024)
+        self.assertEqual(sample["pages_input_per_sec"], 7.0)
+        self.assertEqual(sample["page_reads_per_sec"], 9.0)
+
+    def test_localized_pdh_counters_fail_with_a_language_independent_collection_hint(self):
+        header = (
+            '"(PDH-CSV 4.0) (LocaleX)(-60)",'
+            '"\\\\PC\\Memory\\LocalizedCounterA",'
+            '"\\\\PC\\Memory\\LocalizedCounterB"\n'
         )
         row = '"12/11/2026 10:49:02.059","44766248960","410"\n'
         with tempfile.TemporaryDirectory() as directory:
