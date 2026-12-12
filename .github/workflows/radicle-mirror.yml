@@ -89,141 +89,59 @@ jobs:
       - name: Mirror branches and tags to Radicle
         run: |
           set -euo pipefail
-          # Stop the node on every exit path, including failures. The runner signs with
-          # the delegate key, so on the wire it *is* the delegate Node ID, and a
-          # radicle-node session is keyed by that ID and only one is allowed. A run that
-          # exits without stopping its node leaves the seed holding a half-open session
-          # for another 1-3 minutes, and every connection the next run makes is then
-          # refused with "Closing conflicting session" on the seed side - which is how
-          # runs #615/#618/#622 died seconds after starting (#6170).
-          trap 'rad node stop >/dev/null 2>&1 || true' EXIT
-          rad node start
-          sleep 3
-          # Without a seed policy the node logs "you are not seeding this repository;
-          # skipping sync" and announces to 0 seeds, so set it on every run.
-          rad seed "$RAD_RID" --scope all --no-fetch
+          # BEGIN bounded-clone
+          # Release the delegate session on both success and failure. Give
+          # cleanup its own short bound if the node has stopped responding.
+          trap 'timeout --kill-after=2s 8s rad node stop >/dev/null 2>&1 || true' EXIT
 
-          # Clone fresh from the network on every run. This step used to
-          # restore ~/.radicle/storage from actions/cache, but the cache is
-          # only saved on *successful* runs: once one run failed, every later
-          # run restored the last stored sigref tip and signed its new sigref
-          # on top of that stale tip. The result was a parallel sigref chain
-          # that every seed tracking the delegate's canonical chain rejects
-          # ("delegate 'z6MkeoS5...' has diverged 'rad/sigrefs'"), so the job
-          # could never go green again and the cache could never advance -
-          # a self-sustaining deadlock (see runs #319-#333, 2026-12-09/10).
-          # Runners are ephemeral and the concurrency group already
-          # serializes runs, so always cloning from a seed that tracks the
-          # canonical chain is the only safe base for signing. kedr-nas is
-          # tried first: it verifies the chain before serving it.
-          #
-          # BEGIN bounded-clone (extracted verbatim by
-          # .github/tests/radicle-clone-deadline.test.sh - keep the markers and keep this
-          # block free of ${{ }} interpolation, it is also run against a stubbed `rad`)
-          #
-          # One pass over the seeds can spend 5 x 15s (connect) + 5 x 180s (clone) = 975s
-          # on timeouts alone, so retrying it needs a shared wall-clock deadline: without
-          # one, two passes plus a restart are already 2001s and the 30-minute
-          # timeout-minutes kills the job instead of the exhaustion path below (#6170
-          # review). Every call below is additionally capped by the time actually left.
-          #
-          # A refused session - the failure this addresses - answers in seconds (the red
-          # runs died 13-55s in), while only a real clone needs minutes. So the probing
-          # attempts use a short per-seed cap and restart the node (the previous run's
-          # session on the same Node ID is dropped by the seed after ~1-3 minutes), and
-          # only the last attempt gets the long cap.
-          clone_with_deadline() {
-            local rid="$1" dir="$2" peers="${PEERS:?PEERS is required}"
-            local budget="${CLONE_BUDGET:-600}"
-            local fast="${CLONE_FAST_CAP:-45}"
-            local last="${CLONE_LAST_CAP:-240}"
-            local attempts="${CLONE_ATTEMPTS:-4}"
-            local restart="${CLONE_RESTART_WAIT:-45}"
-            local settle="${CLONE_SETTLE:-3}"
-            local min_left="${CLONE_MIN_LEFT:-20}"
-            local connect="${CONNECT_TIMEOUT:-15}"
-            local end now left cap peer t attempt=1
+          # Limit the entire phase, including node restarts, to ten minutes.
+          # The other mirror phases share the remaining job time.
+          # Clone from a seed on each run so signing starts from its current
+          # sigrefs. Try the seed that verifies the canonical chain first.
+          if timeout --kill-after=5s 595s bash -euo pipefail -c '
+          rid=$1
+          shift
 
-            end=$(( $(date +%s) + budget ))
-            while [ "$attempt" -le "$attempts" ]; do
-                now=$(date +%s)
-                left=$(( end - now ))
-                if [ "$left" -lt 0 ]; then
-                    left=0
-                fi
-                if [ "$left" -lt "$min_left" ]; then
-                    echo "Clone budget ${budget}s exhausted before attempt ${attempt}."
-                    break
-                fi
-                if [ "$attempt" -lt "$attempts" ]; then
-                    cap="$fast"
-                else
-                    cap="$last"
-                fi
-                if [ "$cap" -gt "$left" ]; then
-                    cap="$left"
-                fi
-                echo "Clone attempt ${attempt}/${attempts}: per-seed cap ${cap}s, ${left}s of budget left."
+          for attempt in 1 2 3 4; do
+            if (( attempt > 1 )); then
+              echo "No seed completed the clone; waiting 45s before restarting the node."
+              rad node stop || true
+              sleep 45
+            fi
+            rad node start
+            sleep 3
+            # The restarted node needs a seed policy before it can announce.
+            rad seed "$rid" --scope all --no-fetch
 
-                for peer in $peers; do
-                    now=$(date +%s)
-                    left=$(( end - now ))
-                    t="$connect"
-                    if [ "$t" -gt "$left" ]; then
-                        t="$left"
-                    fi
-                    if [ "$t" -lt 1 ]; then
-                        break
-                    fi
-                    timeout "$t" rad node connect "$peer" --timeout "${t}sec" >/dev/null 2>&1 || true
-                done
-
-                for peer in $peers; do
-                    now=$(date +%s)
-                    left=$(( end - now ))
-                    t="$cap"
-                    if [ "$t" -gt "$left" ]; then
-                        t="$left"
-                    fi
-                    if [ "$t" -lt 1 ]; then
-                        break
-                    fi
-                    # A partial clone would make the next attempt fail on "already exists".
-                    rm -rf "$dir"
-                    if timeout "$t" rad clone "$rid" "$dir" --seed "${peer%%@*}" --timeout "${t}sec" \
-                         >/dev/null 2>&1; then
-                        echo "Cloned ${rid} from ${peer} on attempt ${attempt}."
-                        return 0
-                    fi
-                done
-
-                if [ "$attempt" -lt "$attempts" ]; then
-                    now=$(date +%s)
-                    left=$(( end - now - min_left ))
-                    t="$restart"
-                    if [ "$t" -gt "$left" ]; then
-                        t="$left"
-                    fi
-                    if [ "$t" -gt 0 ]; then
-                        echo "No seed accepted the clone; restarting the node, waiting ${t}s."
-                        rad node stop >/dev/null 2>&1 || true
-                        sleep "$t"
-                        rad node start >/dev/null 2>&1 || true
-                        sleep "$settle"
-                        rad seed "$rid" --scope all --no-fetch >/dev/null 2>&1 || true
-                    fi
-                fi
-                attempt=$(( attempt + 1 ))
+            for peer in "$@"; do
+              rad node connect "$peer" --timeout 15sec || true
             done
-            return 1
-          }
-          # END bounded-clone
 
-          PEERS="$KEDR_SEED $IRIS_SEED $ROSA_SEED $LIW_SEED $BRAVO_SEED"
-          if ! clone_with_deadline "$RAD_RID" larp; then
-            echo "::error::Failed to clone $RAD_RID from any configured seed (budget: ${CLONE_BUDGET:-600}s)."
+            # Session refusals return quickly. Early passes use a short cap;
+            # the last pass can spend longer on a reachable seed.
+            cap=45
+            if (( attempt == 4 )); then
+              cap=240
+            fi
+            for peer in "$@"; do
+              # This is the fresh clone in the ephemeral runner workspace.
+              # Discard partial output before trying another seed.
+              rm -rf -- larp
+              if rad clone "$rid" larp --seed "${peer%%@*}" --timeout "${cap}sec"; then
+                exit 0
+              fi
+            done
+          done
+          exit 1
+          ' _ "$RAD_RID" "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"
+          then
+            :
+          else
+            status=$?
+            echo "::error::Failed to clone $RAD_RID from the configured seeds (clone phase exit $status)."
             exit 1
           fi
+          # END bounded-clone
           cd larp
 
           git remote remove github 2>/dev/null || true
@@ -257,4 +175,3 @@ jobs:
           [ "$synced" = yes ] || { echo "::error::rad sync reached no seeds after 4 attempts"; exit 1; }
           sleep 180
           rad sync status
-          rad node stop || true
