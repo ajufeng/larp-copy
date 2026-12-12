@@ -183,7 +183,11 @@ enum Command {
         apply: bool,
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
-    ZipLogs,
+    ZipLogs {
+        /// The active play log when the launcher writes it outside the package.
+        #[arg(long)]
+        play_log: Option<PathBuf>,
+    },
     /// Report startup timings from the latest play.log without starting the game.
     StartupReport {
         /// Use a specific log instead of looking in the usual logs folders.
@@ -361,7 +365,7 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
+        Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
