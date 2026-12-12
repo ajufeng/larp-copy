@@ -8,7 +8,7 @@ Provide a read-only, standard-library CLI that compares two extracted shader rep
 
 ## Requirements
 - Report added, removed, and content-changed files using deterministic relative paths, SHA-256 hashes, and byte sizes.
-- Report DXIL/interface pairing counts and list DXIL files without sidecars and orphan sidecars. Missing sidecars are informational, not automatically treated as errors.
+- Report DXIL/interface pairing counts using case-insensitive relative-path keys while preserving original paths for display; list DXIL files without sidecars and orphan sidecars. Ambiguous case-fold collisions remain unpaired. Missing sidecars are informational, not automatically treated as errors.
 - Parse the latest shader replacements summary and the latest static samplers line from each optional log.
 - Support human-readable and JSON output.
 - Run on Python 3.9+ on Windows and Linux with no third-party dependencies.

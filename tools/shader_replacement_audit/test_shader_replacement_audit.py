@@ -62,6 +62,32 @@ class SnapshotTests(unittest.TestCase):
         ])
         self.assertEqual(result["orphan_interfaces"], ["orphan.compute.interface"])
 
+    def test_interface_summary_pairs_mixed_case_extensions(self):
+        result = audit.interface_summary([
+            "a.DXIL",
+            "a.INTERFACE",
+            "b.dxil",
+            "b.interface",
+        ])
+
+        self.assertEqual(result["dxil"], 2)
+        self.assertEqual(result["interface"], 2)
+        self.assertEqual(result["paired"], 2)
+        self.assertEqual(result["dxil_without_interface"], [])
+        self.assertEqual(result["orphan_interfaces"], [])
+
+    def test_interface_summary_leaves_ambiguous_casefold_collisions_unpaired(self):
+        result = audit.interface_summary(["a.DXIL", "A.dxil", "a.interface"])
+
+        self.assertEqual(result["dxil"], 2)
+        self.assertEqual(result["interface"], 1)
+        self.assertEqual(result["paired"], 0)
+        self.assertEqual(
+            result["dxil_without_interface"],
+            ["A.dxil", "a.DXIL"],
+        )
+        self.assertEqual(result["orphan_interfaces"], ["a.interface"])
+
     def test_parse_log_uses_latest_replacement_summary_and_sampler_line(self):
         log = self.root / "play.log"
         log.write_text(

@@ -85,28 +85,51 @@ def compare_directories(old_directory: Path, new_directory: Path) -> dict:
     )
 
 
+def _sidecar_index(paths: Iterable[str], suffix: str) -> Dict[str, List[str]]:
+    """Index original paths by a case-insensitive, suffix-free relative path."""
+    suffix = suffix.casefold()
+    index: Dict[str, List[str]] = {}
+    for path in paths:
+        normalized = path.replace("\\", "/")
+        if not normalized.casefold().endswith(suffix):
+            continue
+        key = normalized[:-len(suffix)].casefold()
+        index.setdefault(key, []).append(path)
+    return index
+
+
 def interface_summary(paths: Iterable[str]) -> dict:
     """Summarize matching DXIL/interface sidecars without assuming they are mandatory."""
     files = set(paths)
-    dxil_files = {path for path in files if path.lower().endswith(".dxil")}
+    dxil_files = {path for path in files if path.casefold().endswith(".dxil")}
     interface_files = {
-        path for path in files if path.lower().endswith(".interface")
+        path for path in files if path.casefold().endswith(".interface")
     }
-    expected_interfaces = {
-        str(Path(path).with_suffix(".interface")).replace("\\", "/")
-        for path in dxil_files
-    }
-    expected_dxil = {
-        str(Path(path).with_suffix(".dxil")).replace("\\", "/")
-        for path in interface_files
+    dxil_by_stem = _sidecar_index(dxil_files, ".dxil")
+    interface_by_stem = _sidecar_index(interface_files, ".interface")
+    paired_stems = {
+        stem
+        for stem in dxil_by_stem.keys() & interface_by_stem.keys()
+        if len(dxil_by_stem[stem]) == 1
+        and len(interface_by_stem[stem]) == 1
     }
 
     return {
         "dxil": len(dxil_files),
         "interface": len(interface_files),
-        "paired": len(dxil_files & expected_dxil),
-        "dxil_without_interface": sorted(dxil_files - expected_dxil),
-        "orphan_interfaces": sorted(interface_files - expected_interfaces),
+        "paired": len(paired_stems),
+        "dxil_without_interface": sorted(
+            path
+            for stem, sidecars in dxil_by_stem.items()
+            if stem not in paired_stems
+            for path in sidecars
+        ),
+        "orphan_interfaces": sorted(
+            path
+            for stem, sidecars in interface_by_stem.items()
+            if stem not in paired_stems
+            for path in sidecars
+        ),
     }
 
 
