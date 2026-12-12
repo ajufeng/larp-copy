@@ -2163,6 +2163,11 @@ fn bury(finished: u64) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    static REAPER_SPLIT_STAMPS: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 fn bury_release_with(
     tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
     mut release_done: Vec<ReleaseEntry>,
@@ -2214,6 +2219,8 @@ fn bury_release_with(
                     object: tail,
                 });
                 entry.entries = fit;
+                #[cfg(test)]
+                REAPER_SPLIT_STAMPS.set(Some((entry.at, inline.last().unwrap().at)));
             }
             let (e_entries, e_bytes) = reaper_entry_charge(entry.entries, entry.bytes);
             if let (Some(next_entries), Some(next_bytes)) =
@@ -19312,6 +19319,59 @@ mod execute_own_retirement_tests {
         assert_eq!(drops.each_ref().map(|n| n.load(Ordering::SeqCst)), [0, 0, 1, 1]);
         drop(prefix);
         assert_eq!(drops.each_ref().map(|n| n.load(Ordering::SeqCst)), [1; 4]);
+    }
+
+    #[test]
+    fn reaper_tuple_split_preserves_completion_and_drops_tail_outside_lock() {
+        struct Probe(Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if REAPER_PENDING_TIMESTAMPS.try_lock().is_ok() {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let _state = StateGuard::enter(470, 470);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(REAPER_BYTE_BUDGET - 2 * UNKNOWN_ENTRY_BYTES, vec![GateDrop {
+            entered: entered.clone(),
+            release: release.clone(),
+        }]);
+        entered.wait();
+
+        let drops = [(); 4].map(|_| Arc::new(AtomicUsize::new(0)));
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let item = |i: usize| Probe(drops[i].clone(), unlocked.clone());
+        let counts = || drops.each_ref().map(|n| n.load(Ordering::SeqCst));
+        STARTED.store(471, Ordering::SeqCst);
+        REAPER_SPLIT_STAMPS.set(None);
+        retire_release_payload(4, 0, (
+            vec![item(0)].into_iter(),
+            vec![item(1), item(2)].into_iter(),
+            vec![item(3)].into_iter(),
+        ));
+        bury(470);
+        let before = counts();
+        FINISHED.store(471, Ordering::SeqCst);
+        bury(471);
+        let stamps = REAPER_SPLIT_STAMPS.take();
+        let inline = counts();
+        let unlocked_tail = unlocked.load(Ordering::SeqCst);
+        let stats = reaper_stats();
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(before, [0; 4]);
+        assert_eq!(stamps, Some((471, 471)));
+        assert_eq!(inline, [0, 0, 1, 1]);
+        assert_eq!(unlocked_tail, 2);
+        assert_eq!(stats.queued_entries, 3);
+        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
+        assert_eq!(counts(), [1; 4]);
     }
 
     #[test]
