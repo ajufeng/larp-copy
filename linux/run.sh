@@ -212,6 +212,7 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
+# Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
@@ -224,8 +225,6 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
@@ -246,10 +245,6 @@ case "$GPU_VENDOR" in
         ,,) export RADV_EXPERIMENTAL="transfer_queue" ;;
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
-    fi
-    if [[ -n "${LARP_FSR_PATH:-}" ]]; then
-      export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
     fi
     ;;
 esac
@@ -329,6 +324,7 @@ EOF
 
 TAIL_PID=""
 cleanup() {
+  larp_inhibit_idle_stop
   if [[ -n "$TAIL_PID" ]]; then
     kill "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
@@ -340,6 +336,10 @@ trap cleanup EXIT
 if [[ "$NO_TAIL" -eq 0 ]]; then
   tail -n +1 -f "$LARP_LINUX_LOG" &
   TAIL_PID=$!
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  larp_inhibit_idle_start || true
 fi
 
 set +e
