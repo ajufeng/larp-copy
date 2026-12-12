@@ -11,8 +11,10 @@
 // (120 tiles in the 18 shadow lists where 1386 had their bit set), so the writer's ranges overlapped and the
 // sun showed in a few 16 x 16 tiles only. Why the translation miscounts there is not established.
 //
-// Tile and liveness as in b8f3; the classes are b8f3's block, kept identical (tests/shadow_tile_count.rs):
-// the writer fills exactly the room counted here. As on the console, a group whose thread 0 is not live
+// Tile and liveness as in b8f3 (the tiles in a row, k.z, is used as it stands, as on the console); the classes
+// are b8f3's block, kept identical (tests/shadow_tile_count.rs): the writer fills exactly the room counted here.
+// The tile words are an R32_UINT view, read as RWBuffer<uint> (shaders/replace/README.md); b8f3 on main still
+// reads them as float4 until it is changed too. As on the console, a group whose thread 0 is not live
 // writes nothing.
 
 #include "view_heap_layout.hlsli"
@@ -48,8 +50,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     ByteAddressBuffer cv = ResourceDescriptorHeap[min(ce_heap ? HEAP_VIEW_SLOT : ce, NULL_SLOT)];
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
-    uint width = max(k.z, 1u);
-    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+    uint width = k.z;                           // as the console and b8f3: no clamp
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     // Table 1 +0x0: the floats at bytes 68 and 72, the picture's size.
     uint se = list_word(table1, 0u);
@@ -61,7 +63,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint gid = (group << 10u) + t;
     bool live = edge_x > float((gid % width) << 4u) && edge_y > float((gid / width) << 4u) && gid < count;
 
-    uint word = live ? asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x) : 0u;
+    uint word = live ? words[min((count << 1u) + gid, MAX_ELEMENT)] : 0u;
 
     // 0x138-0x280: its classes, at most two, as a mask.
     uint mask = 0u;
