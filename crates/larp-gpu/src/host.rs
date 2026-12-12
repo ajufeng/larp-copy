@@ -130,7 +130,8 @@ pub(crate) struct Host {
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
     /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
-    uma: bool,
+    /// None if both architecture queries failed and no override resolved it.
+    uma: Option<bool>,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
@@ -4376,31 +4377,31 @@ fn create() -> windows::core::Result<Host> {
                 .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch1).cast(), size_of_val(&arch1) as u32)
                 .is_ok()
             {
-                (arch1.UMA.as_bool(), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
+                (Some(arch1.UMA.as_bool()), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
             } else {
                 let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
                 if device
                     .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
                     .is_ok()
                 {
-                    (arch.UMA.as_bool(), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
+                    (Some(arch.UMA.as_bool()), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
                 } else {
-                    (false, false, "unknown")
+                    (None, false, "unknown")
                 }
             };
             match larp_core::switch::asked("LARP_UMA") {
                 Some(asked) => {
-                    is_uma = asked;
+                    is_uma = Some(asked);
                     source = "env";
                 }
-                _ if !is_uma && on_wine() => {
+                _ if is_uma != Some(true) && on_wine() => {
                     // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
                     // identify integrated APUs via DXGI adapter memory sizes.
                     if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
                         if wine_apu_guess(desc.VendorId, vram, shared) {
-                            is_uma = true;
+                            is_uma = Some(true);
                             source = "wine-dxgi-apu";
                             static SAID: std::sync::Once = std::sync::Once::new();
                             SAID.call_once(|| {
@@ -4416,7 +4417,12 @@ fn create() -> windows::core::Result<Host> {
             }
             (is_uma, coherent, source)
         };
-        tracing::info!(uma, cache_coherent_uma, source = uma_source, "host device: memory architecture");
+        tracing::info!(
+            uma = uma.unwrap_or(false),
+            cache_coherent_uma,
+            source = uma_source,
+            "host device: memory architecture"
+        );
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -20979,8 +20985,8 @@ impl Host {
             .map_err(String::as_str)
     }
 
-    /// The host adapter's dedicated video memory in bytes (its physical
-    /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
+    /// Dedicated video memory in bytes, or 0 if unavailable. On UMA this
+    /// can be just a reservation. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
     pub(crate) fn adapter_memory(&self) -> u64 {
         self.adapter
@@ -20999,6 +21005,11 @@ impl Host {
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
     pub(crate) fn is_uma(&self) -> bool {
+        self.uma.unwrap_or(false)
+    }
+
+    /// The resolved host policy, preserving an unknown architecture for the pager.
+    pub(crate) fn uma_classification(&self) -> Option<bool> {
         self.uma
     }
 
