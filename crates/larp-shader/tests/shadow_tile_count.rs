@@ -205,17 +205,32 @@ fn the_count_and_the_writer_read_the_tile_alike() {
         assert_eq!(line(&count, start), line(&write, start), "{start}");
     }
 
-    // The words are an R32_UINT view: eae3 reads them as uint, with no asuint. (b8f3 on main
-    // still reads float4 and asuint; its own change will bring it here.)
+    // The words are an R32_UINT view: both programs declare it RWBuffer<uint> and read the word
+    // as it stands, with no asuint and no float4 view (README "Descriptors").
+    for (name, lines) in [("count", &count), ("writer", &write)] {
+        assert_eq!(
+            line(lines, "RWBuffer<"),
+            "RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];",
+            "the {name}'s view of the tile words"
+        );
+        assert_eq!(
+            word_read(lines),
+            "words[min((count << 1u) + gid, MAX_ELEMENT)]",
+            "the {name}'s read of the tile word"
+        );
+        let code = lines.join("\n");
+        assert!(
+            !code.contains("asuint("),
+            "the {name} reads the words through asuint"
+        );
+        assert!(!code.contains("float4"), "the {name} has a float4 view");
+    }
+    // The writer also stores the packed word through the same view, as it is.
     assert_eq!(
-        line(&count, "RWBuffer<"),
-        "RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];"
+        line(&write, "words[min(at, MAX_ELEMENT)]"),
+        "words[min(at, MAX_ELEMENT)] = value;",
+        "the writer's store of the tile word"
     );
-    assert_eq!(
-        word_read(&count),
-        "words[min((count << 1u) + gid, MAX_ELEMENT)]"
-    );
-    assert!(!COUNT.contains("asuint("), "the count reads the words as uint");
 }
 
 /// The expression that reads the tile's word (element 2 count + gid), from `words[` to the
