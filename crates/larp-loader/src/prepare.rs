@@ -202,63 +202,9 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 mod tests {
     use super::*;
 
-    fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
-        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
-        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn minimal_pe() -> Vec<u8> {
-        const PE: usize = 0x80;
-        const FILE: usize = PE + 4;
-        const OPTIONAL: usize = FILE + 20;
-        const SECTION: usize = OPTIONAL + 0xF0;
-
-        let mut bytes = vec![0; 0x400];
-        bytes[..2].copy_from_slice(b"MZ");
-        put_u32(&mut bytes, 0x3C, PE as u32);
-        bytes[PE..PE + 4].copy_from_slice(b"PE\0\0");
-
-        put_u16(&mut bytes, FILE, 0x8664);
-        put_u16(&mut bytes, FILE + 2, 1);
-        put_u16(&mut bytes, FILE + 16, 0xF0);
-        put_u16(&mut bytes, FILE + 18, 0x0022);
-
-        put_u16(&mut bytes, OPTIONAL, 0x020B);
-        put_u32(&mut bytes, OPTIONAL + 4, 0x200);
-        put_u32(&mut bytes, OPTIONAL + 16, 0x1000);
-        put_u32(&mut bytes, OPTIONAL + 20, 0x1000);
-        put_u64(&mut bytes, OPTIONAL + 24, 0x140000000);
-        put_u32(&mut bytes, OPTIONAL + 32, 0x1000);
-        put_u32(&mut bytes, OPTIONAL + 36, 0x200);
-        put_u32(&mut bytes, OPTIONAL + 56, 0x2000);
-        put_u32(&mut bytes, OPTIONAL + 60, 0x200);
-        put_u16(&mut bytes, OPTIONAL + 68, 3);
-        put_u16(&mut bytes, OPTIONAL + 70, 0x0140);
-        put_u64(&mut bytes, OPTIONAL + 72, 0x100000);
-        put_u64(&mut bytes, OPTIONAL + 80, 0x1000);
-        put_u64(&mut bytes, OPTIONAL + 88, 0x100000);
-        put_u64(&mut bytes, OPTIONAL + 96, 0x1000);
-        put_u32(&mut bytes, OPTIONAL + 108, 16);
-
-        bytes[SECTION..SECTION + 5].copy_from_slice(b".text");
-        put_u32(&mut bytes, SECTION + 8, 0x200);
-        put_u32(&mut bytes, SECTION + 12, 0x1000);
-        put_u32(&mut bytes, SECTION + 16, 0x200);
-        put_u32(&mut bytes, SECTION + 20, 0x200);
-        put_u32(&mut bytes, SECTION + 36, 0x60000020);
-        bytes
-    }
-
     #[test]
     fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
-        let original = minimal_pe();
+        let original = build_pe(0x1000, &[DIR64 << 12 | 0x018, DIR64 << 12 | 0x020]);
         let borrowed = prepare(&original).expect("borrowed preparation should accept the fixture");
 
         let owned_input = original.clone();
@@ -281,6 +227,16 @@ mod tests {
             "hash must identify the unmodified image"
         );
         assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 8),
+            Some(0),
+            "TLS callback relocation must be neutralised on the owned path"
+        );
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 10),
+            Some(DIR64 << 12 | 0x020),
+            "unrelated relocation must be preserved on the owned path"
+        );
         assert_eq!(owned.info.machine, borrowed.info.machine);
         assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
         assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
