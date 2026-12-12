@@ -6056,7 +6056,7 @@ mod tests {
         assert!(host.buffer_slots().is_empty());
 
         assert!(super::super::write_record(handle, View::ConsoleSampler([0; 27])));
-        let read_console = host.make_from(5, handle, By::Draw, false);
+        let read_console = host.make_from(5, handle, By::Draw, Again::No);
         assert!(matches!(read_console, Some(View::ConsoleSampler(_))), "{read_console:?}");
         assert!(host.buffer_slots().is_empty());
     }
