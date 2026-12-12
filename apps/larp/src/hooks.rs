@@ -980,7 +980,10 @@ mod range_allocator_tests {
     }
 }
 
-const RECORD_SET_PUSH_BYTES: u32 = 0x30;
+// Budget the verified pusher's 0x20 argument plus the 0x10 record header.
+// This assumes a payload length. If it already includes the header, the
+// guard triggers 16 bytes early. The walker uses each stored size instead.
+const RECORD_SET_PUSH_BYTES: u32 = 0x20 + 0x10;
 const RECORD_SET_NEAR: u32 = 0xFF00;
 const RECORD_SET_KEEP: u32 = 0x8000;
 const RECORD_SET_LOG_LIMIT: u64 = 16;
@@ -995,6 +998,8 @@ thread_local! {
     static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Assumed Windows x64 signatures are kill(record) and compact(set), with
+// the single address in RCX. Prologue checks identify sites, not their ABI.
 type RecordSetFn = unsafe extern "system" fn(u64);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
