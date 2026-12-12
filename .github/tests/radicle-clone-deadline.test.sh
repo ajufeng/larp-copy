@@ -82,7 +82,9 @@ cat > "$scratch/timeout" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "timeout $*" >> "$CALLS"
+outer=false
 if [[ $1 == --kill-after=5s && $2 == 595s && $3 == bash ]]; then
+  outer=true
   if [[ $MODE == timeout ]]; then
     exit 124
   fi
@@ -104,12 +106,15 @@ if (( status == 124 )); then
   now=$(cat "$CLOCK")
   printf '%s\n' "$((now + grace))" > "$CLOCK"
 fi
+if [[ $outer == true ]]; then
+  cat "$CLOCK" > "$PHASE_CLOCK"
+fi
 exit "$status"
 STUB
 chmod +x "$scratch/date" "$scratch/rad" "$scratch/sleep" "$scratch/timeout"
 
 run_phase() {
-  export MODE=$1 CALLS="$scratch/$1.calls" CLOCK="$scratch/$1.clock"
+  export MODE=$1 CALLS="$scratch/$1.calls" CLOCK="$scratch/$1.clock" PHASE_CLOCK="$scratch/$1.phase-clock"
   printf '1000\n' > "$CLOCK"
   mkdir "$scratch/run-$1"
   status=0
@@ -150,7 +155,7 @@ run_phase hang
 test "$status" -eq 1
 test "$(grep -c '^rad clone ' "$CALLS")" -eq 10
 test "$(grep -c '^rad node start' "$CALLS")" -eq 2
-test "$(( $(cat "$CLOCK") - 1000 ))" -le 570
+test "$(( $(cat "$PHASE_CLOCK") - 1000 ))" -le 570
 grep -q 'clone phase exit 1' "$scratch/hang.out"
 echo 'PASS: slow seeds cannot outlive the 570-second shared phase budget'
 
