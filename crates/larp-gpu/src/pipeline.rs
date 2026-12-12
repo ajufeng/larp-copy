@@ -314,7 +314,7 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad);
+            let done = translate(&self.container, quad, None);
             drop(zone);
             match done {
                 Ok(t) => {
@@ -347,6 +347,7 @@ impl Shader {
             stage,
             hash: hash.to_owned(),
             container: Arc::from([]),
+            builder_spilled: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
             unreplaced: fallback,
@@ -1480,10 +1481,12 @@ mod stream_tests {
         let make_shader = |stage: &'static str, container: Vec<u8>| super::Shader {
             stage,
             hash: "0000000000000000".to_owned(),
-            container,
+            container: container.into(),
             builder_spilled: std::sync::OnceLock::new(),
             translated: std::sync::OnceLock::new(),
             quad: std::sync::OnceLock::new(),
+            unreplaced: std::sync::OnceLock::new(),
+            unreplaced_quad: std::sync::OnceLock::new(),
         };
 
         let endpgm = [0xBF81_0000_u32];
@@ -1779,10 +1782,12 @@ mod stream_tests {
                     Arc::new(super::Shader {
                         stage: "compute",
                         hash: format!("{i:016x}"),
-                        container: bytes.clone(),
+                        container: Arc::from(bytes.as_slice()),
                         builder_spilled: std::sync::OnceLock::new(),
                         translated: std::sync::OnceLock::new(),
                         quad: std::sync::OnceLock::new(),
+                        unreplaced: std::sync::OnceLock::new(),
+                        unreplaced_quad: std::sync::OnceLock::new(),
                     })
                 })
                 .collect();
