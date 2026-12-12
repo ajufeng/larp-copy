@@ -843,9 +843,9 @@ fn dlssg_state_ok(code: i32) -> bool {
 }
 
 /// Whether `slSetConstants` should force `reset = TRUE` because FG is resuming
-/// from off or following a present gap longer than [`STALL_RESET_GAP`].
+/// from off/untagged frames or following a present gap longer than [`STALL_RESET_GAP`].
 fn should_reset_constants(was_on: bool, gap: Option<std::time::Duration>) -> bool {
-    !was_on || gap.is_some_and(|d| d > STALL_RESET_GAP)
+    !was_on || gap.is_none_or(|d| d > STALL_RESET_GAP)
 }
 
 /// Updates the stuck-FG watchdog after `slDLSSGGetState`. Returns `true` when
@@ -1517,7 +1517,25 @@ mod tests {
             true,
             Some(std::time::Duration::from_millis(16))
         ));
-        assert!(!should_reset_constants(true, None));
+        assert!(should_reset_constants(true, None));
+    }
+
+    #[test]
+    fn an_untagged_frame_with_failed_disable_forces_reset_on_resume() {
+        let now = std::time::Instant::now();
+        let mut state = State {
+            on: true,
+            generated: 1,
+            native_most: 1,
+            most: 1,
+            last_tagged: Some(now),
+            ..Default::default()
+        };
+
+        state.clear_tagged();
+        assert_eq!(state.transition(false, 1, |_, _| -1), None);
+        assert!(state.on, "failed OFF must preserve the active state");
+        assert!(state.prepare_tagged(now + std::time::Duration::from_millis(16)));
     }
 
     #[test]
