@@ -1,16 +1,5 @@
 # Coding and preparing a PR: details for AGENTS.md
 
-## Keeping a PR current
-
-- Bring a PR up to date by merging `main` into its branch, never by
-  force-pushing a rebase: reviewers' context and line comments survive, and
-  the squash merge flattens the history anyway.
-- Run checks against the commit the PR is based on, not `main` by name, which
-  moves while you work.
-- A PR that needs another unmerged PR says "builds on #N" in its description;
-  it merges after that one, and until then its diff shows the base's commits.
-- A push that dismisses a review: re-request that reviewer.
-
 ## Shared helpers, not copies
 
 Two pieces of code that read the same thing their own way drift apart: one
@@ -18,6 +7,14 @@ gets a fix or a new case and the other doesn't. When a change needs logic
 that already exists, call it; when it repeats logic, write the helper and
 move the copies onto it in the same PR, or in one right after. A test that
 asserts two copies are equal is not a substitute for one source.
+
+The same goes for values. When two places must agree on one (a format's byte
+size, a heap's slot count, a cache key's inputs), derive both from one source
+and don't store what can be computed.
+
+Accepted: both sites use `size_of::<Slot>()`.
+
+Rejected: the literal `64` written in both, kept equal by hand.
 
 The on/off switches are the worked example. A reader that treats presence as
 "on" turns a switch on for `LARP_D3D12_DEBUG=0` (`=0` is still "set"), and
@@ -42,19 +39,8 @@ let named = std::env::var("LARP_NAME_OBJECTS").as_deref() == Ok("1");
 ```
 
 A switch of another shape (default-on, opt-in only on an exact word, a
-number) gets a new function in `switch.rs` beside `on`, not a local parser.
-
-## Before / after evidence for shader and pipeline changes
-
-- Build base and head, and run both on the same machine.
-- Alternate the runs (base, head, base, head, ...) at least three times each
-  to cancel machine drift; compare medians, and report the spread.
-- `larp translate` needs the title's own shader files, given as an explicit
-  path. Contributors without the game can't produce these numbers; say so.
-- Report which programs' emitted DXIL changed (count and the largest byte
-  deltas), and translation failures gained or lost. For a shader PR that's
-  the PR's real reach, and it checks the cache-impact claim.
-- For NVIDIA (wave32) and AMD (wave64) impact, run both host profiles.
+number) uses the function in `switch.rs` that fits (`asked`, `word`,
+`exact_on`) or gets a new one beside them, not a local parser.
 
 ## One purpose per PR
 
@@ -88,18 +74,66 @@ PR closed.
 
 Rejected: a loop that closes every PR whose title matches a search.
 
-## Replacing console behaviour
+## Types carry the rules
 
-Code that reproduces what the console does (a shader replacement, an HLE
-function, a format decoder) keeps the original's data types, view formats and
-arithmetic. Where it deliberately differs, a comment and the PR say how and
-why. Compare it with the original, not with itself.
+Make an invalid state unrepresentable where the type can carry it: an enum
+over a bool or a free string, a type per distinct kind of value (a title
+address, a host GPU address, a heap slot). A runtime check stays as the
+backstop behind the type. A type that wraps a host limit converts totally
+(it rounds, clamps or splits, and counts when it does), because a value the
+host rejects can still be valid on the console. In an existing module, "Match
+the module" below comes first.
 
-Accepted: a buffer view of format `R32_UINT` read as `uint`; a 32-bit counter
-that wraps (`wrapping_add`) as the console's does.
+Accepted: `enum Filter { Point, Linear }`.
 
-Rejected: that view read as `float4`; a clamp or `saturating_add` the
-original doesn't have, added without saying so.
+Rejected: `filter: u32`, with "0 = point, 1 = linear" in a comment.
+
+## Preconditions and access
+
+The callee owns the preconditions every caller needs: check them once at the
+entry of the call, not per element or in every caller. A function asks for only
+the access it needs.
+
+Accepted: `fn total(sizes: &[u32])`.
+
+Rejected: `fn total(sizes: &mut Vec<u32>)` that only reads.
+
+## Before adding an abstraction or a hand-rolled piece
+
+Name the abstraction's consumers and show their code with and without it. Use
+the standard library or a dependency the workspace already has before writing
+"just N lines" of your own, and count the tests, docs and upkeep those lines
+bring. Existing code shows a shape works, not that it should stay: argue from
+guarantees and cost. Name things for what they do, not by metaphor.
+
+A deferral is a tripwire, not a promise: leave a note on the code that must
+change, or a test that fails when the awaited event happens, not a comment
+"revisit when X".
+
+Accepted: a test asserting the driver limit the workaround assumes, failing
+when the limit changes.
+
+Rejected: `// TODO: revisit once the driver is fixed`.
+
+## Order is defined where it is stored
+
+Anything that feeds a cache key, a disk blob, a log line or the order of
+submission iterates in a defined order: a `HashMap`'s order is random.
+
+Accepted: collect the keys and sort them, or use a `BTreeMap`, before writing
+the blob.
+
+Rejected: writing a blob while iterating a `HashMap`.
+
+## Structure
+
+- A module has one purpose and exports only that interface; dependencies
+  point from the wiring toward the core, never back. An entry point stays
+  thin and its logic lives in a library module.
+- A named struct instead of a tuple with more than three elements or repeated
+  element types; tuning values are named constants.
+- A new `allow` is item-level and says why. In a file with a file-level
+  `#![allow]`, rely on it.
 
 ## Gates
 
@@ -150,3 +184,14 @@ tool, "Generated with ...") and no notes about the session that produced it.
 Accepted: `// The title reads this slot after the fence signals, so it stays mapped.`
 
 Rejected: `// Fixed in #NNNN after a crash report; this was 64 before.`
+
+## Public items are documented as written
+
+Document every public item when you write it, not in a later pass: what a
+caller observes, purpose first, in the mood the module already uses. Module docs are a short
+top-down introduction. Don't restate the next line, and delete a comment whose
+reason is gone.
+
+Accepted: `/// Reads the switch \`name\`: off when unset or an off word.`
+
+Rejected: `/// Gets the value.` on a function named `value`.

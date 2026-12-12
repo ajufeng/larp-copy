@@ -45,8 +45,7 @@ Rejected: "This might cause issues on some systems; consider more testing."
 ## Checklist
 
 The hard invariants and PR rules in AGENTS.md sections 1 and 3 apply too.
-Below, the rules in `docs/agents/coding.md` and `docs/agents/testing.md` as
-questions; open the rule's section there when a question is unclear. Each
+Below, the rules in `docs/agents/` as questions; open the rule's section there when a question is unclear. Each
 "no" is a should, or a blocker when you can state the concrete failure.
 
 Code:
@@ -59,7 +58,8 @@ Code:
 - Shared helpers: does new code call the existing helper rather than repeat
   its logic, and is there one source rather than copies kept equal by a test?
 - Replacements: does code that reproduces console behaviour match the
-  original's types, view formats and arithmetic, with every deviation stated?
+  original's types, view formats and arithmetic, with every deviation stated
+  (`docs/agents/shaders.md`)?
 - Gates: does each new gate test the property that causes the problem, and
   is a vendor or Wine gate only on a workaround for that vendor or Wine?
 - Module conventions: does code in an existing module use its neighbours'
@@ -70,7 +70,23 @@ Code:
   PR numbers or people? Are commit messages free of AI-attribution trailers
   and session notes?
 - Evidence: does a performance, shader or GPU claim carry before/after
-  numbers as coding.md's evidence section asks?
+  numbers as shaders.md's evidence section asks?
+- Types and errors: can an invalid state be built that a type could rule
+  out? Can input (title data, a driver, a file) reach a panic, an unchecked
+  narrowing cast or an arithmetic wrap (`docs/agents/errors.md`)? Does
+  anything that feeds a cache key, blob or log iterate in a defined order?
+- Unsafe and FFI: does each `unsafe` block carry a `SAFETY` reason, each shared
+  `repr(C)` struct a size and offset assert, and each FFI boundary a way out
+  that doesn't unwind (`docs/agents/unsafe.md`)? Does a resource outlive every
+  submission that uses it?
+- Hot paths and threads: any allocation, lock or counter per call outside
+  `diagnostics`; any lock held across a host call or wait; any GPU wait with
+  no timeout; any non-`Relaxed` ordering with no comment
+  (`docs/agents/hot-paths.md`, `docs/agents/concurrency.md`)?
+- Shader cache: is each new translator source in `sources()` and each
+  translator switch in `SWITCHES` (`docs/agents/shaders.md`)?
+- Git: does the PR's history show a conflict resolved from one side only?
+  Does a commit hold only its own files (`docs/agents/git.md`)?
 - Currency: was `main` merged in rather than a rebase force-pushed, and does
   a stacked PR name the PR it builds on?
 
@@ -82,6 +98,8 @@ Tests:
 - Do expected values come from the spec, the format or the original, rather
   than locking in the code's current output?
 - Is it free of timing, shared log capture and unisolated process-wide state?
+- Does each negative test have a positive control, and does a hardware test
+  skip rather than panic when there is no device?
 - Does the evidence show every test binary's `test result:` line, not only an
   exit code?
 - Do slow and hardware suites stay out of the default `cargo test` run?

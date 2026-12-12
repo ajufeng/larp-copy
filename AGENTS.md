@@ -5,12 +5,19 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## Read Before You Act
 - Before writing or changing code, or preparing a PR, read `docs/agents/coding.md` and follow it.
 - Before writing, changing or running a test, read `docs/agents/testing.md` and follow it.
+- Before writing error handling, a panic path (`unwrap`, `expect`), arithmetic or an `as` cast that sizes or addresses memory, a log line or a message a player may see, read `docs/agents/errors.md` and follow it.
+- Before writing or changing `unsafe`, an `extern "C"` / `extern "system"` function or hook, a `repr(C)` type, or code that drops or frees a resource a GPU submission may still use, read `docs/agents/unsafe.md` and follow it.
+- Before touching a per-draw, per-dispatch, per-descriptor or per-copy path, or changing a hasher or a build profile setting, read `docs/agents/hot-paths.md` and follow it.
+- Before adding or changing a thread, lock, atomic, or a wait on the GPU or a fence, read `docs/agents/concurrency.md` and follow it.
+- Before changing shader translation (`crates/larp-shader/`, `shaders/`), a shader replacement, the shader cache or its keys (`shader_cache.rs`, `larp_shader::SWITCHES`), or code that reproduces console behaviour (an HLE function, a format decoder), or before making a shader or pipeline timing claim, read `docs/agents/shaders.md` and follow it.
+- Before a commit, merge, rebase, cherry-pick, force-push, or removing a branch or worktree, discarding uncommitted changes, or when bringing a PR up to date, read `docs/agents/git.md` and follow it.
+- Before stating that something works, writing a PR description or report, writing a claim about the code, or acting on a review finding, read `docs/agents/verifying.md` and follow it.
 - Before reviewing a PR (as a reviewer, or when asked to check one) or approving a fork CI run, read `docs/agents/reviewing.md` and follow it.
 - Before working on NVIDIA Reflex 2 Frame Warp, read `docs/agents/reflex2-framewarp.md` and follow it.
 
 ## 1. Hard Invariants (Never Violate)
 - **PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
-- **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`. A change that is correct and no slower everywhere ships everywhere; a gate tests the property that causes the problem, not a stand-in for it (`docs/agents/coding.md`).
+- **Platform gating (`CONTRIBUTING.md` Rule 2):** never break Windows NVIDIA `main`. A change that is correct and no slower everywhere ships everywhere. A workaround is gated on the property that causes the problem (a driver behaviour, a device feature or limit, a vkd3d-proton behaviour), read where larp can read it; `on_wine()` and `is_amd()` only when Wine or the vendor itself is the cause (`docs/agents/coding.md`). AMD-only work may also target `amd-test`; Linux work targets `main`.
 - **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
 - **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
 - **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).
@@ -47,16 +54,18 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Use and write shared helpers:** when code reads, parses or decides something another part of larp also does, call the existing helper, or add one and move the copies onto it, so behaviour can't drift between copies. Example: every on/off `LARP_*` switch goes through `larp_core::switch::on` (`docs/agents/coding.md`).
 - **One purpose per PR:** every file and line in it serves the stated fix or feature (`docs/agents/coding.md`); a test goes in the test module or file for the code it covers (`docs/agents/testing.md`).
 - **Check everything a change reaches:** before changing a shared function, list its callers and check the new behaviour is right for each; before a script or command acts on many items (PRs, issues, files), list exactly what it will touch and run it on that list (`docs/agents/coding.md`).
-- **Replacements match the original:** code that reproduces the console's behaviour (a shader replacement, an HLE function) keeps the original's data types, view formats and arithmetic; a deliberate deviation is stated in a comment and in the PR (`docs/agents/coding.md`).
+- **Replacements match the original:** code that reproduces the console's behaviour (a shader replacement, an HLE function) keeps the original's data types, view formats and arithmetic; a deliberate deviation is stated in a comment and in the PR (`docs/agents/shaders.md`).
 - **Repo text describes the code:** comments and docs state what the code can't show; PR numbers, people, dates and history go in the commit message (the backlog issues named here are pointers, not history). Commit messages carry no AI-attribution trailers or session notes (`docs/agents/coding.md`).
 - **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — pass the same input path for both measurements, or use the same `LARP_GAME_DIR` when omitting the path — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Tests prove a contract:** expected values come from the spec, the format or the console's original, never from the code's current output (`docs/agents/testing.md`).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
 - **Tests never flake:** assert on typed values, not captured log text; no timing-dependent asserts; isolate tests that read process-wide state (`docs/agents/testing.md`).
-- **Timing evidence:** base and head on the same machine, alternating runs, medians; list the programs whose DXIL changed (`docs/agents/coding.md`).
+- **Timing evidence:** base and head on the same machine, alternating runs, medians; list the programs whose DXIL changed (`docs/agents/shaders.md`).
 - **Stacked PRs:** say "builds on #N" in the description and merge in that order.
-- **Keep pushed history:** bring a PR up to date by merging `main` in, never by force-pushing a rebase; check against the PR's base commit, not a moving `main`.
+- **Keep pushed history:** bring a PR up to date by merging `main` in, never by force-pushing a rebase; check against the PR's base commit, not a moving `main` (`docs/agents/git.md`).
+- **Git stays recoverable:** resolve conflicts with the base in view (`zdiff3`), run destructive git (reset, force-remove, branch delete) as its own step, and commit with explicit paths (`docs/agents/git.md`).
+- **Claims are checked:** every function, feature or crate a PR, doc or review names exists on current `main` (`docs/agents/verifying.md`).
 - **After a push dismisses a review, re-request it** so the reviewer is notified.
 - **Rust formatting:** Do not run `cargo fmt --all` blindly as a routine check in this workspace. A blanket formatting pass can rewrite many unrelated files. Use the repository toolchain, inspect `git diff --stat` and `git status --short` immediately after formatting, and restore unrelated churn. Keep workspace-wide formatting out of focused functional PRs unless it is explicitly requested.
 
@@ -83,5 +92,5 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Revert first on regressions:** When a merged PR causes a confirmed visual, crash, or performance regression, **revert it first** cleanly instead of stacking speculative band-aid fixes on top of a broken commit.
 
 ## 6. Instruction Files Stay Lean
-- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `reviewing.md`, `testing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here and its explanation in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
+- `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
 
