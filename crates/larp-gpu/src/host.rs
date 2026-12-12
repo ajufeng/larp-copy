@@ -133,6 +133,9 @@ pub(crate) struct Host {
     uma: bool,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
+    /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
+    /// the count is not known ([`Host::graphics_queues`]).
+    graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3684,6 +3687,7 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             }),
         )?;
+        let graphics_queues = crate::vkqueue::graphics_queues(&device, &queue);
         let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
         let compute_fence: ID3D12Fence =
             step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
@@ -3831,6 +3835,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             uma,
             cache_coherent_uma,
+            graphics_queues,
         })
     }
 }
@@ -19553,6 +19558,17 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+    }
+
+    /// How many Vulkan queues vkd3d-proton has in the family the graphics
+    /// queue runs on, and from where, read once when the device was made
+    /// ([`crate::vkqueue::graphics_queues`]); an error says why it is not
+    /// known (always on a native D3D12 driver).
+    pub(crate) fn graphics_queues(&self) -> Result<crate::vkqueue::GraphicsQueues, &str> {
+        self.graphics_queues
+            .as_ref()
+            .copied()
+            .map_err(String::as_str)
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical
