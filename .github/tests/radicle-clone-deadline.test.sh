@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the exact workflow block with mock Radicle commands and no network.
+# Exercise the exact workflow block with mock Radicle commands and a fake clock.
 set -euo pipefail
 
 workflow=${1:-"$(dirname "$0")/../workflows/radicle-mirror.yml"}
@@ -17,28 +17,65 @@ export RAD_RID=rad:test KEDR_SEED=kedr@seed IRIS_SEED=iris@seed
 export ROSA_SEED=rosa@seed LIW_SEED=liw@seed BRAVO_SEED=bravo@seed
 export PATH="$scratch:$PATH"
 
+cat > "$scratch/date" <<'STUB'
+#!/usr/bin/env bash
+cat "$CLOCK"
+STUB
+
+cat > "$scratch/sleep" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+now=$(cat "$CLOCK")
+printf '%s\n' "$((now + $1))" > "$CLOCK"
+echo "sleep $1" >> "$CALLS"
+STUB
+
 cat > "$scratch/rad" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "rad $*" >> "$CALLS"
+advance() {
+  local now
+  now=$(cat "$CLOCK")
+  printf '%s\n' "$((now + $1))" > "$CLOCK"
+}
 if [[ $1 == clone ]]; then
+  cap=0
+  while (($#)); do
+    if [[ $1 == --timeout ]]; then
+      cap=${2%sec}
+      break
+    fi
+    shift
+  done
   # Each failed clone leaves partial output. The next clone must start clean.
   if [[ -e larp ]]; then
     echo 'unexpected partial clone' >> "$CALLS"
     exit 2
   fi
   mkdir larp
-  if [[ $MODE == late && "${*: -1}" == 50sec ]]; then
-    touch larp/ready
-    exit 0
-  fi
-  exit 1
+  case "$MODE" in
+    late)
+      if [[ $cap == 240 ]]; then
+        advance 120
+        touch larp/ready
+        exit 0
+      fi
+      advance 1
+      exit 1
+      ;;
+    refuse)
+      advance 1
+      exit 1
+      ;;
+    hang)
+      advance "$cap"
+      exit 124
+      ;;
+  esac
 fi
-STUB
-
-cat > "$scratch/sleep" <<'STUB'
-#!/usr/bin/env bash
-echo "sleep $*" >> "$CALLS"
+advance 1
+exit 0
 STUB
 
 cat > "$scratch/timeout" <<'STUB'
@@ -50,25 +87,30 @@ if [[ $1 == --kill-after=5s && $2 == 595s && $3 == bash ]]; then
     exit 124
   fi
 fi
+grace=${1#*=}
+grace=${grace%s}
+cap=${2%s}
 shift 2
-exec "$@"
+if [[ $1 == sleep && $2 =~ ^[0-9]+$ ]] && (( $2 > cap )); then
+  sleep "$cap"
+  status=124
+else
+  set +e
+  "$@"
+  status=$?
+  set -e
+fi
+if (( status == 124 )); then
+  now=$(cat "$CLOCK")
+  printf '%s\n' "$((now + grace))" > "$CLOCK"
+fi
+exit "$status"
 STUB
-chmod +x "$scratch/rad" "$scratch/sleep" "$scratch/timeout"
-
-# Worst-case operation caps, including every seed connect and clone:
-# pass 1 = 10s start + 3s wait + 10s seed + 5*15s connect + 5*10s clone = 148s
-# restart = 3s stop + 45s wait = 48s
-# pass 2 = 10s start + 3s wait + 10s seed + 5*15s connect + 5*50s clone = 348s
-# Operation caps total 544s; timeout kill grace adds 20s, for 564s total.
-first_pass=$((10 + 3 + 10 + 5 * 15 + 5 * 10))
-second_pass=$((10 + 3 + 10 + 5 * 15 + 5 * 50))
-kill_grace=$((10 * 1 + 4 * 2 + 1 * 2))
-worst_case=$((first_pass + 3 + 45 + second_pass + kill_grace))
-test "$worst_case" -eq 564
-test "$worst_case" -lt 595
+chmod +x "$scratch/date" "$scratch/rad" "$scratch/sleep" "$scratch/timeout"
 
 run_phase() {
-  export MODE=$1 CALLS="$scratch/$1.calls"
+  export MODE=$1 CALLS="$scratch/$1.calls" CLOCK="$scratch/$1.clock"
+  printf '1000\n' > "$CLOCK"
   mkdir "$scratch/run-$1"
   status=0
   (cd "$scratch/run-$1" && bash ../clone.sh) > "$scratch/$1.out" 2>&1 || status=$?
@@ -80,24 +122,39 @@ run_phase() {
   fi
 }
 
+# A refused session is quick: all four passes run, with three 45-second waits.
+run_phase refuse
+test "$status" -eq 1
+test "$(grep -c '^rad clone ' "$CALLS")" -eq 20
+test "$(grep -c '^rad node start' "$CALLS")" -eq 4
+test "$(grep -c '^rad node stop' "$CALLS")" -eq 4
+grep -q 'clone phase exit 1' "$scratch/refuse.out"
+grep -q '^timeout --kill-after=1s 16s rad node connect ' "$CALLS"
+grep -q '^timeout --kill-after=1s 45s rad clone ' "$CALLS"
+grep -q '^timeout --kill-after=1s 240s rad clone ' "$CALLS"
+test "$(( $(cat "$CLOCK") - 1000 ))" -lt 570
+echo 'PASS: four quick-refusal passes run within the shared deadline'
+
+# A real clone that only succeeds on the final pass gets the full 240-second cap.
 run_phase late
 test "$status" -eq 0
 test -f "$scratch/run-late/larp/ready"
-test "$(grep -c '^rad clone ' "$CALLS")" -eq 6
-test "$(grep -c '^rad node start' "$CALLS")" -eq 2
-grep -q '^timeout --kill-after=2s 10s rad node start$' "$CALLS"
-grep -q '^timeout --kill-after=2s 10s rad seed ' "$CALLS"
-grep -q '^timeout --kill-after=1s 10s rad clone ' "$CALLS"
-grep -q '^timeout --kill-after=1s 50s rad clone ' "$CALLS"
-echo 'PASS: fresh clone retries fit the deadline and preserve a late successful checkout'
+test "$(grep -c '^rad clone ' "$CALLS")" -eq 16
+test "$(grep -c '^rad node start' "$CALLS")" -eq 4
+grep -q '^timeout --kill-after=1s 240s rad clone ' "$CALLS"
+echo 'PASS: a late 240-second clone can succeed on the final pass'
 
-run_phase refuse
+# Hanging clones consume the same deadline; the phase stops before starting
+# another pass that cannot finish inside the remaining budget.
+run_phase hang
 test "$status" -eq 1
 test "$(grep -c '^rad clone ' "$CALLS")" -eq 10
 test "$(grep -c '^rad node start' "$CALLS")" -eq 2
-grep -q 'clone phase exit 1' "$scratch/refuse.out"
-echo 'PASS: both bounded seed passes stop and clean up'
+test "$(( $(cat "$CLOCK") - 1000 ))" -le 595
+grep -q 'clone phase exit 1' "$scratch/hang.out"
+echo 'PASS: slow seeds cannot outlive the 595-second phase wrapper'
 
+# The outer timeout is reported and the node is still stopped by the EXIT trap.
 run_phase timeout
 test "$status" -eq 1
 grep -q 'clone phase exit 124' "$scratch/timeout.out"
@@ -105,4 +162,4 @@ if grep -q '^rad clone ' "$CALLS"; then
   echo 'FAIL: clone ran after the phase timed out' >&2
   exit 1
 fi
-echo 'PASS: a phase timeout is reported and the node is stopped'
+echo 'PASS: an outer timeout is reported and the node is stopped'
