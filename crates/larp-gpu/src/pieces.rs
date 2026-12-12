@@ -1609,7 +1609,9 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn place(&self, bytes: &[u8]) {
-            assert!((1..=UNIT as usize).contains(&bytes.len()));
+            assert!(!bytes.is_empty());
+            let len = (bytes.len() as u64).next_multiple_of(UNIT);
+            RANGE[1].store(len, Relaxed);
             let system = bytes.as_ptr() as usize;
             let mut g = state();
             let s = g.get_or_insert_with(State::default);
@@ -1618,7 +1620,7 @@ pub(crate) mod test_support {
                 id: s.next_id,
                 slot: 0,
                 offset: 0,
-                len: UNIT,
+                len,
                 system,
                 used: bytes.len(),
                 object: 0,
