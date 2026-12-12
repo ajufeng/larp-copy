@@ -11904,6 +11904,9 @@ impl Host {
     /// cannot advance `STARTED` ahead of this list and `late` `COMPUTE`
     /// flights cannot land and `bury(started + 1)` before `fences[GRAPHICS]`
     /// completes this mark.
+    ///
+    /// Only return Err before execution. Presenting may immediately reset
+    /// the allocator on Err and tracks successful runs by the caller fence.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         let cmd: ID3D12CommandList = list.cast()?;
         let active = enter_submit_guard();
@@ -11936,7 +11939,12 @@ impl Host {
         }
         self.card_sent(crate::queues::GRAPHICS);
         active.finish_run_own();
-        signalled
+        drop(submitted);
+        if let Err(error) = signalled {
+            // The host mark protects retirement, not the caller's allocator.
+            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+        }
+        Ok(())
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a

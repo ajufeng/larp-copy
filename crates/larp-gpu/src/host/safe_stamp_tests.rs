@@ -1010,16 +1010,16 @@ fn run_own_signal_failure_and_cast_failure_guard_safety() {
         host.assert_no_unexpected_calls();
     }
 
-    // Failure on either `Signal` after `ExecuteCommandLists` still commits `finish_run_own()`.
-    for (base, fail_host_graphics) in [(60, false), (70, true)] {
+    // A completed caller fence covers a failed host mark.
+    {
+        let base = 70;
         let _state = StateGuard::enter(base, base);
         let host = mock_host::MockHostGuard::new();
         let own_list = mock_host::new_mock_graphics_list();
         let own_fence = mock_host::new_mock_fence(Some(&host.graphics_state));
         let host_gfx_fence = host.fences[crate::queues::GRAPHICS].as_raw() as usize;
         let own_list_ptr = own_list.as_raw() as usize;
-        let own_fence_ptr = own_fence.as_raw() as usize;
-        host.set_fail_signal_fence(Some(if fail_host_graphics { host_gfx_fence } else { own_fence_ptr }));
+        host.set_fail_signal_fence(Some(host_gfx_fence));
 
         let pause = mock_host::ExecutePause::new(own_list_ptr);
         host.set_pause(Some(Arc::clone(&pause)));
@@ -1033,16 +1033,54 @@ fn run_own_signal_failure_and_cast_failure_guard_safety() {
             pause.allow_proceed();
             handle.join().expect("run_own thread")
         });
-        // A completed caller fence covers a failed host mark. Propagate
-        // only the caller's own Signal failure, as run_own did before.
-        assert_eq!(res.is_ok(), fail_host_graphics);
-        assert_eq!(host.run_own_fence.load(Ordering::Acquire), if fail_host_graphics { 0 } else { 1 });
+        res.unwrap();
+        assert_eq!(host.run_own_fence.load(Ordering::Acquire), 0);
         assert_window_idle();
         assert_eq!(STARTED.load(Ordering::SeqCst), base);
         assert_buries_at(&deferred, base, base + 1, "post-ExecuteCommandLists Signal failure");
         assert_eq!(retired_waiting(), 0);
         host.assert_no_unexpected_calls();
     }
+}
+
+#[test]
+fn run_own_caller_signal_failure_stops_before_allocator_reuse() {
+    // Isolate the process-wide, write-once failure reporter.
+    const CHILD: &str = "RUN_OWN_CALLER_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        // A distinct exit code also catches a filter that matched no tests.
+        assert_eq!(status.code(), Some(42));
+        return;
+    }
+
+    on_failure(|message| std::panic::panic_any(message.to_owned()));
+    let _state = StateGuard::enter(60, 60);
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    host.set_graphics_defer_signal(true);
+    host.set_fail_signal_fence(Some(caller.as_raw() as usize));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        host.run_own(&list, &caller, 1)
+    }))
+    .expect_err("neither Ok nor Err may return to the allocator pool");
+    assert!(failure.downcast_ref::<String>().unwrap().contains("caller fence signal failed after execution"));
+    let graphics = crate::queues::GRAPHICS;
+    assert_eq!(host.run_own_fence.load(Ordering::Acquire), 1);
+    assert_eq!(host.signalled[graphics].load(Ordering::Acquire), 1);
+    // SAFETY: both mock fences are live and neither has completed.
+    unsafe {
+        assert_eq!(caller.GetCompletedValue(), 0);
+        assert_eq!(host.fences[graphics].GetCompletedValue(), 0);
+    }
+    assert_window_idle();
+    host.assert_no_unexpected_calls();
+    std::process::exit(42);
 }
 
 #[test]
