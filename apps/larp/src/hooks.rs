@@ -1002,13 +1002,10 @@ pub fn record_set_guard_enabled(value: Option<&std::ffi::OsStr>) -> bool {
     value == Some(std::ffi::OsStr::new("1"))
 }
 
-// Bound storage without allocating on entry. Collisions only serialize unrelated sets.
-// This covers hook callbacks, not the original push or other accesses by the title.
-static RECORD_SET_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
-
-fn record_set_lock(set: u64) -> &'static std::sync::Mutex<()> {
-    &RECORD_SET_LOCKS[(set >> 3) as usize % RECORD_SET_LOCKS.len()]
-}
+// A helper visiting A can push B. Serialize all visits so that recursive
+// entry already holds the only callback lock and cannot race a visit to B.
+// This does not lock the original push or other accesses by the title.
+static RECORD_SET_VISIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // Never evict an address, even on reuse. None in an occupied slot means shared
 // for the rest of the process. If all 64 candidate slots are occupied, the
@@ -1046,9 +1043,14 @@ fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
     // Even a recursive push can reveal a second producer. Never hold the
     // ownership table across a callback lock or a call into the title.
     let owned = record_set_owned(set);
-    // Reject reentry before taking the callback lock.
-    if RECORD_SET_BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
-        return;
+    match RECORD_SET_BUSY.try_with(|b| b.replace(true)) {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(_) => {
+            // Without TLS we cannot visit, but must still drain any active visit.
+            drop(RECORD_SET_VISIT.lock());
+            return;
+        }
     }
     struct BusyGuard;
     impl Drop for BusyGuard {
@@ -1057,7 +1059,7 @@ fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
         }
     }
     let _busy = BusyGuard;
-    if let Ok(_guard) = record_set_lock(set).lock() {
+    if let Ok(_guard) = RECORD_SET_VISIT.lock() {
         // A shared set must still wait for an in-flight callback before
         // returning to the original push. Recheck after waiting.
         if owned && record_set_owned(set) {
@@ -1391,7 +1393,7 @@ mod record_set_guard_tests {
 
     #[test]
     fn second_thread_permanently_disables_intervention_for_only_that_set() {
-        use super::{record_set_lock, with_record_set_lock};
+        use super::{RECORD_SET_VISIT, with_record_set_lock};
         use std::sync::{TryLockError, mpsc};
 
         const SET: u64 = 0x1238;
@@ -1404,7 +1406,7 @@ mod record_set_guard_tests {
             visits += 1;
             with_record_set_lock(SET, || panic!("recursive entry"));
             worker = Some(std::thread::spawn(move || {
-                assert!(matches!(record_set_lock(SET).try_lock(), Err(TryLockError::WouldBlock)));
+                assert!(matches!(RECORD_SET_VISIT.try_lock(), Err(TryLockError::WouldBlock)));
                 ready.send(()).unwrap();
                 let mut entered = false;
                 with_record_set_lock(SET, || entered = true);
@@ -1418,6 +1420,38 @@ mod record_set_guard_tests {
         with_record_set_lock(SET, || panic!("original owner regained access"));
         with_record_set_lock(COLLISION, || visits += 1);
         assert_eq!(visits, 3);
+    }
+
+    #[test]
+    fn nested_cross_set_push_waits_for_the_other_threads_visit() {
+        use super::with_record_set_lock;
+        use std::{sync::mpsc, time::Duration};
+
+        // Distinct buckets under the old (set >> 3) % 64 scheme.
+        const A: u64 = 0x3210;
+        const B: u64 = 0x3218;
+        let (ready, started) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            with_record_set_lock(B, || {
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    with_record_set_lock(A, || {
+                        with_record_set_lock(A, || panic!("same-set recursion"));
+                        with_record_set_lock(B, || panic!("nested intervention"));
+                        // The original B push would resume here.
+                        resume.send(()).unwrap();
+                    });
+                });
+                started.recv().unwrap();
+                assert_eq!(
+                    resumed.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+            });
+            resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        with_record_set_lock(B, || panic!("shared B regained access"));
     }
 
     #[test]
