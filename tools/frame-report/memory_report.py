@@ -11,9 +11,9 @@ The command writes memory.csv and memory.json.
 """
 import argparse
 import csv
-from pathlib import Path
-import re
 import json
+import re
+from pathlib import Path
 
 from frame_report import _logical_lines, log_encoding, timestamp
 
@@ -61,13 +61,13 @@ def memory_samples(lines, start=None, end=None, *, require_records=False):
             continue
 
         values = [float(value) for value in match.groups()]
-        sample = dict(
-            utc=instant.isoformat().replace("+00:00", "Z"),
-            private_commit_mb=values[0],
-            working_set_mb=values[1],
-            available_physical_mb=values[2],
-            commit_headroom_mb=values[3],
-        )
+        sample = {
+            "utc": instant.isoformat().replace("+00:00", "Z"),
+            "private_commit_mb": values[0],
+            "working_set_mb": values[1],
+            "available_physical_mb": values[2],
+            "commit_headroom_mb": values[3],
+        }
         for field, pattern in OPTIONAL.items():
             value = re.search(pattern, line)
             sample[field] = float(value[1]) if value else None
@@ -91,23 +91,23 @@ def summarize(samples):
         values = [sample[field] for sample in samples if sample.get(field) is not None]
         return round(min(values), 2) if values else None
 
-    return dict(
-        start=samples[0]["utc"],
-        end=samples[-1]["utc"],
-        samples=len(samples),
-        peak_private_commit_mb=peak("private_commit_mb"),
-        peak_working_set_mb=peak("working_set_mb"),
-        minimum_available_physical_mb=minimum("available_physical_mb"),
-        minimum_commit_headroom_mb=minimum("commit_headroom_mb"),
-        peak_host_copies_mb=peak("host_copies_mb"),
-        peak_snapshot_buffers_mb=peak("snapshot_buffers_mb"),
-        peak_host_textures_mb=peak("host_textures_mb"),
-        peak_upload_buffers_mb=peak("upload_buffers_mb"),
-        peak_shared_buffers_mb=peak("shared_buffers_mb"),
-        peak_card_buffers_mb=peak("card_buffers_mb"),
-        coverage={field: sum(sample.get(field) is not None for sample in samples)
-                  for field in FIELDS},
-    )
+    return {
+        "start": samples[0]["utc"],
+        "end": samples[-1]["utc"],
+        "samples": len(samples),
+        "peak_private_commit_mb": peak("private_commit_mb"),
+        "peak_working_set_mb": peak("working_set_mb"),
+        "minimum_available_physical_mb": minimum("available_physical_mb"),
+        "minimum_commit_headroom_mb": minimum("commit_headroom_mb"),
+        "peak_host_copies_mb": peak("host_copies_mb"),
+        "peak_snapshot_buffers_mb": peak("snapshot_buffers_mb"),
+        "peak_host_textures_mb": peak("host_textures_mb"),
+        "peak_upload_buffers_mb": peak("upload_buffers_mb"),
+        "peak_shared_buffers_mb": peak("shared_buffers_mb"),
+        "peak_card_buffers_mb": peak("card_buffers_mb"),
+        "coverage": {field: sum(sample.get(field) is not None for sample in samples)
+                     for field in FIELDS},
+    }
 
 
 def main(argv=None):

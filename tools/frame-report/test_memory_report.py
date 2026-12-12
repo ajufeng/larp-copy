@@ -94,7 +94,7 @@ class MemoryReportTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, memory_report.__file__, log,
                  "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
-                capture_output=True, text=True,
+                capture_output=True, text=True, check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             csv_text = output.with_suffix(".csv").read_text(encoding="utf-8")
@@ -127,7 +127,7 @@ class MemoryReportTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, memory_report.__file__, log,
                      "2026-01-01T00:00:00Z", "2026-01-01T00:00:02Z", output],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 summary = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
@@ -136,10 +136,10 @@ class MemoryReportTests(unittest.TestCase):
                 self.assertEqual(summary["peak_card_buffers_mb"], 256)
 
     def test_cli_reassembles_79_column_private_boundary_in_supported_encodings(self):
-        record = memory_line("2026-12-07T19:00:00.123456Z", 12345, 2000, 3000, 4000)
+        record = memory_line("2026-12-07T19:00:00.123456Z", 1234567, 2000, 3000, 4000)
         chunks = tee_wrap(record)
-        self.assertTrue(chunks[0].endswith("MB private"), chunks[0])
-        self.assertTrue(chunks[1].startswith("("), chunks[1])
+        self.assertNotIn(" MB private", chunks[0], chunks[0])
+        self.assertTrue(chunks[1].startswith("private ("), chunks[1])
         wrapped = "\r\n".join(chunks) + "\r\n"
         logs = {
             "utf-8": wrapped.encode("utf-8"),
@@ -156,12 +156,12 @@ class MemoryReportTests(unittest.TestCase):
                 result = subprocess.run(
                     [sys.executable, memory_report.__file__, log,
                      "2026-12-07T19:00:00Z", "2026-12-07T19:01:00Z", output],
-                    capture_output=True, text=True,
+                    capture_output=True, text=True, check=False,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 summary = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
                 self.assertEqual(summary["samples"], 1)
-                self.assertEqual(summary["peak_private_commit_mb"], 12345)
+                self.assertEqual(summary["peak_private_commit_mb"], 1234567)
                 self.assertEqual(summary["peak_working_set_mb"], 2000)
 
     def test_versioned_captures_keep_the_full_output_stem(self):
@@ -191,7 +191,7 @@ class MemoryReportTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, memory_report.__file__, log,
                  "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
-                capture_output=True, text=True,
+                capture_output=True, text=True, check=False,
             )
             self.assertEqual(result.returncode, 2)
             self.assertIn("No host memory samples in this UTC range", result.stderr)
@@ -209,7 +209,7 @@ class MemoryReportTests(unittest.TestCase):
             result = subprocess.run(
                 [sys.executable, memory_report.__file__, log,
                  "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", root / "memory"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, check=False,
             )
             self.assertEqual(result.returncode, 2)
             self.assertIn("diagnostics build", result.stderr)

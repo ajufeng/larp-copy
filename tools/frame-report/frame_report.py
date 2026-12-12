@@ -105,7 +105,7 @@ def _relevant(line):
     return ("times between presents over " in line or "dropped per frame:" in line
             or "card's time by what ran" in line or "card memory, the system's count:" in line
             or re.search(r"\bfps, [\d.]+ ms/frame\b", line) is not None
-            or ("memory: " in line and " MB private" in line))
+            or "copystat: memory:" in line)
 
 
 def _incomplete(line):
@@ -128,9 +128,9 @@ def _incomplete(line):
         required = (HOST["ms"], HOST["draws"], HOST["dropped"])
         if any(number(line, p) is None for p in required):
             return True
-    if "memory: " in line and " MB private" in line:
-        # The copystat record ends with the card-buffer counter; keep joining
-        # even when an earlier physical chunk already contains the core fields.
+    if "copystat: memory:" in line:
+        # Keep joining the detailed copystat record until its final card-buffer
+        # counter, even when a physical break splits the private-memory field.
         return re.search(r"\d+ card buffers [\d.]+ MB\s*$", line) is None
     return False
 
