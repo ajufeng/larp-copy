@@ -118,7 +118,7 @@ jobs:
               rad node connect "$peer" --timeout 15sec || true
             done
 
-            # Bound both the process and Radicle's own clone operation. The
+            # Bound both the process and the Radicle clone operation. The
             # operation caps total 544s; kill grace adds 20s, leaving 31s inside 595s
             cap=10
             if (( attempt == 2 )); then
