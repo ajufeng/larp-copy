@@ -80,6 +80,14 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         view_heap_limit: 1_000_000,
         view_title_limit: 524_288,
         host_uses_wave32: true,
+        bvh_fences_enabled: false,
+        heap_first_lane_enabled: false,
+        coherent_views_enabled: false,
+        loop_exit: false,
+        join_edges: false,
+        defer_pixel_discards: false,
+        single_return: false,
+        no_live_quads: None,
         host_float_bits: 0,
         host_nvidia: true,
         shader_opt: 0x7f,
@@ -1595,4 +1603,21 @@ fn host_vendor_changes_both_translation_digests() {
     let settings = SettingsKeyInputs { host_nvidia: !base.settings.host_nvidia, ..base.settings };
     assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
     assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+}
+
+#[test]
+fn resolved_host_settings_change_both_keys() {
+    let base = base_inputs();
+    let check = |settings| {
+        assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
+        assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+    };
+    check(SettingsKeyInputs { bvh_fences_enabled: true, ..base.settings });
+    check(SettingsKeyInputs { heap_first_lane_enabled: true, ..base.settings });
+    check(SettingsKeyInputs { coherent_views_enabled: true, ..base.settings });
+    check(SettingsKeyInputs { loop_exit: true, ..base.settings });
+    check(SettingsKeyInputs { join_edges: true, ..base.settings });
+    check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
+    check(SettingsKeyInputs { single_return: true, ..base.settings });
+    check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
 }

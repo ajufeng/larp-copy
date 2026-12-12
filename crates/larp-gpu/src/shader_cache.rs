@@ -62,6 +62,14 @@ struct SettingsKeyInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    bvh_fences_enabled: bool,
+    heap_first_lane_enabled: bool,
+    coherent_views_enabled: bool,
+    loop_exit: bool,
+    join_edges: bool,
+    defer_pixel_discards: bool,
+    single_return: bool,
+    no_live_quads: Option<&'a str>,
     host_float_bits: u32,
     host_nvidia: bool,
     shader_opt: u32,
@@ -141,6 +149,18 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &settings.view_heap_limit.to_le_bytes());
     hash_bytes(hash, &settings.view_title_limit.to_le_bytes());
     hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
+    hash_bytes(hash, &[
+        u8::from(settings.bvh_fences_enabled),
+        u8::from(settings.heap_first_lane_enabled),
+        u8::from(settings.coherent_views_enabled),
+        u8::from(settings.loop_exit),
+        u8::from(settings.join_edges),
+        u8::from(settings.defer_pixel_discards),
+        u8::from(settings.single_return),
+    ]);
+    if let Some(key) = settings.no_live_quads {
+        hash_tagged(hash, b"opt", b"no_live_quads", key.as_bytes());
+    }
     hash_bytes(hash, &settings.host_float_bits.to_le_bytes());
     hash_bytes(hash, &[u8::from(settings.host_nvidia)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
@@ -188,7 +208,16 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
     crate::descriptor::host::probe_view_limit();
     let extra_switches =
         collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
+    let quads = larp_shader::emit::no_live_quads_key();
     let settings = SettingsKeyInputs {
+        bvh_fences_enabled: larp_shader::emit::bvh_fences_enabled(),
+        heap_first_lane_enabled: larp_shader::emit::heap_first_lane_enabled(),
+        coherent_views_enabled: larp_shader::emit::coherent_views_enabled(),
+        loop_exit: larp_shader::emit::loop_exit(),
+        join_edges: larp_shader::emit::join_edges(),
+        defer_pixel_discards: larp_shader::emit::defer_pixel_discards(),
+        single_return: larp_shader::emit::single_return(),
+        no_live_quads: quads.as_deref(),
         loop_limit,
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
