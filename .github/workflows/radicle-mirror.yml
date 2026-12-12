@@ -89,17 +89,19 @@ jobs:
       - name: Mirror branches and tags to Radicle
         run: |
           set -euo pipefail
+          # Stop the node on every exit path, including failures. The runner signs with
+          # the delegate key, so on the wire it *is* the delegate Node ID, and a
+          # radicle-node session is keyed by that ID and only one is allowed. A run that
+          # exits without stopping its node leaves the seed holding a half-open session
+          # for another 1-3 minutes, and every connection the next run makes is then
+          # refused with "Closing conflicting session" on the seed side - which is how
+          # runs #615/#618/#622 died seconds after starting (#6170).
+          trap 'rad node stop >/dev/null 2>&1 || true' EXIT
           rad node start
           sleep 3
           # Without a seed policy the node logs "you are not seeding this repository;
           # skipping sync" and announces to 0 seeds, so set it on every run.
           rad seed "$RAD_RID" --scope all --no-fetch
-
-          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
-            rad node connect "$peer" --timeout 15sec || true
-          done
-          sleep 3
-          rad node status
 
           # Clone fresh from the network on every run. This step used to
           # restore ~/.radicle/storage from actions/cache, but the cache is
@@ -114,16 +116,112 @@ jobs:
           # serializes runs, so always cloning from a seed that tracks the
           # canonical chain is the only safe base for signing. kedr-nas is
           # tried first: it verifies the chain before serving it.
-          cloned=0
-          for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
-            nid="${peer%%@*}"
-            if rad clone "$RAD_RID" larp --seed "$nid" --timeout 180sec; then
-              cloned=1
-              break
-            fi
-          done
-          if [ "$cloned" -ne 1 ]; then
-            echo "::error::Failed to clone $RAD_RID from any configured seed."
+          #
+          # BEGIN bounded-clone (extracted verbatim by
+          # .github/tests/radicle-clone-deadline.test.sh - keep the markers and keep this
+          # block free of ${{ }} interpolation, it is also run against a stubbed `rad`)
+          #
+          # One pass over the seeds can spend 5 x 15s (connect) + 5 x 180s (clone) = 975s
+          # on timeouts alone, so retrying it needs a shared wall-clock deadline: without
+          # one, two passes plus a restart are already 2001s and the 30-minute
+          # timeout-minutes kills the job instead of the exhaustion path below (#6170
+          # review). Every call below is additionally capped by the time actually left.
+          #
+          # A refused session - the failure this addresses - answers in seconds (the red
+          # runs died 13-55s in), while only a real clone needs minutes. So the probing
+          # attempts use a short per-seed cap and restart the node (the previous run's
+          # session on the same Node ID is dropped by the seed after ~1-3 minutes), and
+          # only the last attempt gets the long cap.
+          clone_with_deadline() {
+            local rid="$1" dir="$2" peers="${PEERS:?PEERS is required}"
+            local budget="${CLONE_BUDGET:-600}"
+            local fast="${CLONE_FAST_CAP:-45}"
+            local last="${CLONE_LAST_CAP:-240}"
+            local attempts="${CLONE_ATTEMPTS:-4}"
+            local restart="${CLONE_RESTART_WAIT:-45}"
+            local settle="${CLONE_SETTLE:-3}"
+            local min_left="${CLONE_MIN_LEFT:-20}"
+            local connect="${CONNECT_TIMEOUT:-15}"
+            local end now left cap peer t attempt=1
+
+            end=$(( $(date +%s) + budget ))
+            while [ "$attempt" -le "$attempts" ]; do
+                now=$(date +%s)
+                left=$(( end - now ))
+                if [ "$left" -lt 0 ]; then
+                    left=0
+                fi
+                if [ "$left" -lt "$min_left" ]; then
+                    echo "Clone budget ${budget}s exhausted before attempt ${attempt}."
+                    break
+                fi
+                if [ "$attempt" -lt "$attempts" ]; then
+                    cap="$fast"
+                else
+                    cap="$last"
+                fi
+                if [ "$cap" -gt "$left" ]; then
+                    cap="$left"
+                fi
+                echo "Clone attempt ${attempt}/${attempts}: per-seed cap ${cap}s, ${left}s of budget left."
+
+                for peer in $peers; do
+                    now=$(date +%s)
+                    left=$(( end - now ))
+                    t="$connect"
+                    if [ "$t" -gt "$left" ]; then
+                        t="$left"
+                    fi
+                    if [ "$t" -lt 1 ]; then
+                        break
+                    fi
+                    timeout "$t" rad node connect "$peer" --timeout "${t}sec" >/dev/null 2>&1 || true
+                done
+
+                for peer in $peers; do
+                    now=$(date +%s)
+                    left=$(( end - now ))
+                    t="$cap"
+                    if [ "$t" -gt "$left" ]; then
+                        t="$left"
+                    fi
+                    if [ "$t" -lt 1 ]; then
+                        break
+                    fi
+                    # A partial clone would make the next attempt fail on "already exists".
+                    rm -rf "$dir"
+                    if timeout "$t" rad clone "$rid" "$dir" --seed "${peer%%@*}" --timeout "${t}sec" \
+                         >/dev/null 2>&1; then
+                        echo "Cloned ${rid} from ${peer} on attempt ${attempt}."
+                        return 0
+                    fi
+                done
+
+                if [ "$attempt" -lt "$attempts" ]; then
+                    now=$(date +%s)
+                    left=$(( end - now - min_left ))
+                    t="$restart"
+                    if [ "$t" -gt "$left" ]; then
+                        t="$left"
+                    fi
+                    if [ "$t" -gt 0 ]; then
+                        echo "No seed accepted the clone; restarting the node, waiting ${t}s."
+                        rad node stop >/dev/null 2>&1 || true
+                        sleep "$t"
+                        rad node start >/dev/null 2>&1 || true
+                        sleep "$settle"
+                        rad seed "$rid" --scope all --no-fetch >/dev/null 2>&1 || true
+                    fi
+                fi
+                attempt=$(( attempt + 1 ))
+            done
+            return 1
+          }
+          # END bounded-clone
+
+          PEERS="$KEDR_SEED $IRIS_SEED $ROSA_SEED $LIW_SEED $BRAVO_SEED"
+          if ! clone_with_deadline "$RAD_RID" larp; then
+            echo "::error::Failed to clone $RAD_RID from any configured seed (budget: ${CLONE_BUDGET:-600}s)."
             exit 1
           fi
           cd larp
