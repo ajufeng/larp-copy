@@ -998,6 +998,35 @@ thread_local! {
     static RECORD_SET_BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+pub fn record_set_guard_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+// Bound storage without allocating on entry. Collisions only serialize unrelated sets.
+// This covers hook callbacks, not the original push or other accesses by the title.
+static RECORD_SET_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+
+fn record_set_lock(set: u64) -> &'static std::sync::Mutex<()> {
+    &RECORD_SET_LOCKS[(set >> 3) as usize % RECORD_SET_LOCKS.len()]
+}
+
+fn with_record_set_lock(set: u64, visit: impl FnOnce()) {
+    // Reject reentry before locking, including a helper recursively pushing another set.
+    if RECORD_SET_BUSY.try_with(|b| b.replace(true)).unwrap_or(true) {
+        return;
+    }
+    struct BusyGuard;
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            let _ = RECORD_SET_BUSY.try_with(|b| b.set(false));
+        }
+    }
+    let _busy = BusyGuard;
+    if let Ok(_guard) = record_set_lock(set).lock() {
+        visit();
+    }
+}
+
 // Assumed Windows x64 signatures are kill(record) and compact(set), with
 // the single address in RCX. Prologue checks identify sites, not their ABI.
 type RecordSetFn = unsafe extern "system" fn(u64);
@@ -1189,16 +1218,6 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
         return;
     }
 
-    struct BusyGuard;
-    impl Drop for BusyGuard {
-        fn drop(&mut self) {
-            let _ = RECORD_SET_BUSY.try_with(|b| b.set(false));
-        }
-    }
-
-    let _ = RECORD_SET_BUSY.try_with(|b| b.set(true));
-    let busy = BusyGuard;
-
     // SAFETY: `kill_addr` and `compact_addr` were verified against the known image before installing.
     let (kill_fn, compact_fn) = unsafe {
         (
@@ -1213,7 +1232,6 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
     }
     // SAFETY: `c` is the set being pushed on this thread.
     unsafe { compact_fn(c) };
-    drop(busy);
 
     let verified = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // SAFETY: `c` remains valid on this thread after compaction.
@@ -1256,21 +1274,19 @@ unsafe fn handle_near_record_set_overflow(c: u64) {
 
 /// Entry hook on the title's type-`0x1a` record pusher (`rcx` = record set).
 unsafe extern "C" fn record_set_pusher_entry(regs: *mut larp_loader::callhook::Regs) {
-    if RECORD_SET_BUSY.try_with(std::cell::Cell::get).unwrap_or(true) {
-        return;
-    }
     // SAFETY: `larp_loader::callhook` passes a valid pointer to the saved registers.
     let c = unsafe { (*regs).rcx };
     if c == 0 || c & 7 != 0 || c >= 1 << 47 {
         return;
     }
-    // SAFETY: `c` is an aligned non-null user-mode record-set pointer (`used` is u16 at +0x26).
-    let used = unsafe { ((c + 0x26) as *const u16).read_volatile() };
-    if u32::from(used) + RECORD_SET_PUSH_BYTES <= RECORD_SET_NEAR {
-        return;
-    }
-    // SAFETY: `c` is the set being pushed on the current thread and is approaching the 16-bit limit.
-    unsafe { handle_near_record_set_overflow(c) };
+    with_record_set_lock(c, || {
+        // SAFETY: the supported pusher must supply a live set with u16 used at +0x26.
+        let used = unsafe { ((c + 0x26) as *const u16).read_volatile() };
+        if u32::from(used) + RECORD_SET_PUSH_BYTES > RECORD_SET_NEAR {
+            // SAFETY: the same set must remain valid throughout the callback.
+            unsafe { handle_near_record_set_overflow(c) };
+        }
+    });
 }
 
 /// Installs the 16-bit record-set overflow guard for known builds
@@ -1325,6 +1341,40 @@ pub fn record_set_guard(blake3_hex: &str, base: usize, image_size: usize) {
 
 #[cfg(test)]
 mod record_set_guard_tests {
+    #[test]
+    fn requires_explicit_opt_in() {
+        assert!(!super::record_set_guard_enabled(None));
+        for value in ["", "0", "true", " 1", "2"] {
+            assert!(!super::record_set_guard_enabled(Some(value.as_ref())));
+        }
+        assert!(super::record_set_guard_enabled(Some("1".as_ref())));
+    }
+
+    #[test]
+    fn same_set_serializes_threads_and_skips_recursion() {
+        use super::{record_set_lock, with_record_set_lock};
+        use std::sync::{TryLockError, mpsc};
+
+        const SET: u64 = 0x1238;
+        let (ready, waiting) = mpsc::channel();
+        let mut worker = None;
+        with_record_set_lock(SET, || {
+            with_record_set_lock(SET, || panic!("recursive entry"));
+            worker = Some(std::thread::spawn(move || {
+                assert!(matches!(record_set_lock(SET).try_lock(), Err(TryLockError::WouldBlock)));
+                ready.send(()).unwrap();
+                let mut entered = false;
+                with_record_set_lock(SET, || entered = true);
+                assert!(entered);
+            }));
+            waiting.recv().unwrap();
+        });
+        worker.unwrap().join().unwrap();
+        let mut reused = false;
+        with_record_set_lock(SET, || reused = true);
+        assert!(reused);
+    }
+
     use super::{
         RECORD_SET_KEEP, RECORD_SET_PUSH_BYTES, RETAIL_BUILD, RecordSetHead, RecordSetTrimPlan,
         oldest_live_to_kill, plan_record_set_trim, record_set_head_from, verify_image_bytes,
