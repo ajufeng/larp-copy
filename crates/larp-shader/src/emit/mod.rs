@@ -267,7 +267,7 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: the established passes plus native FP16 where enabled (`1151`).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -279,6 +279,8 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
+///   256 loop-invariant instructions computed once, before their loop
+///   (opt-in; `383` enables it with the established passes).
 ///   512 backward guarded-demand simplification (opt-in; `639` enables it
 ///   with the established passes).
 ///   1024 native SM 6.2 16-bit float ops where the host supports them.
