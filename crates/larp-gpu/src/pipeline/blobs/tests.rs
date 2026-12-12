@@ -592,7 +592,7 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
 const HANG_GUARD: Duration = Duration::from_secs(120);
 
 fn pso_named(tag: &[u8]) -> String {
-    name("compute", tag, &[tag], "")
+    name("compute", tag, &super::super::samplers::Places::none(), &[tag], "")
 }
 
 fn pipeline_store_write(store: &Store, blob_name: &str, payload: &[u8]) {
