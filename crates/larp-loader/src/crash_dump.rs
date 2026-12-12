@@ -349,22 +349,27 @@ fn prune(folder: &Path, keep: usize) {
 mod tests {
     use super::*;
 
-    // A lock around DbgHelp cannot stop other loader tests from unmapping
-    // memory while MiniDumpWriteDump reads it (ERROR_PARTIAL_COPY). Run each
-    // self-dump alone in a fresh copy of the test binary.
-    fn run_in_child() -> bool {
+    // A lock around DbgHelp cannot stop other tests from unmapping memory
+    // while MiniDumpWriteDump reads it (ERROR_PARTIAL_COPY). Give each real
+    // dump its own process with only the selected test running.
+    fn ran_in_child() -> bool {
         const CHILD: &str = "DUMP_TEST_CHILD";
         let thread = std::thread::current();
         let name = thread.name().expect("named test thread");
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
             .env(CHILD, name)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "{name} exited with {status}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         true
     }
 
@@ -389,7 +394,7 @@ mod tests {
     /// minidump file ("MDMP").
     #[test]
     fn writes_a_minidump() {
-        if run_in_child() {
+        if ran_in_child() {
             return;
         }
         let dir = folder("write");
@@ -407,7 +412,7 @@ mod tests {
     /// On the parked thread, naming this one, as often as asked.
     #[test]
     fn writes_on_its_own_thread() {
-        if run_in_child() {
+        if ran_in_child() {
             return;
         }
         let dir = folder("thread");
@@ -453,7 +458,7 @@ mod tests {
     /// thread still finishes and names its file.
     #[test]
     fn waits_a_bounded_time() {
-        if run_in_child() {
+        if ran_in_child() {
             return;
         }
         let dir = folder("bounded");
