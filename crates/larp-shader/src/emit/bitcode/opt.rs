@@ -938,9 +938,67 @@ impl Module {
         }
     }
 
-    // Two uses of undef can take different values, including opposite signs.
+    // Even identical SSA operands can choose opposite zero signs through
+    // undef. Only follow producers whose results are stable across uses.
     fn is_legacy_square(&self, a: V, b: V) -> bool {
-        a == b && !self.is_undef(a)
+        let mut budget = 32;
+        a == b && self.stable_square_input(a, &mut budget)
+    }
+
+    fn stable_square_input(&self, v: V, budget: &mut u32) -> bool {
+        if let V::Const(c) = v {
+            return match &self.consts[c as usize].1 {
+                Const::Int(_) | Const::Float(_) => true,
+                Const::Aggregate(fields) => {
+                    fields.iter().all(|&x| self.int_k(V::Const(x)).is_some())
+                }
+                Const::Undef => false,
+            };
+        }
+        let V::Inst(i) = v else { return false };
+        // Count instructions rather than constant operands of handles and loads.
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let mut stable = |x| self.stable_square_input(x, budget);
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::Bitcast, x) => stable(*x),
+            Op::Bin(Bin::Add | Bin::And, x, y) => stable(*x) && stable(*y),
+            Op::Bin(Bin::Shl | Bin::LShr, x, y) => {
+                matches!(self.int_k(*y), Some((32, 0..=31))) && stable(*x)
+            }
+            Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                "dx.op.unary.f32" => {
+                    matches!(args.as_slice(), [op, x] if self.int_value(*op) == Some(7) && stable(*x))
+                }
+                "dx.op.binary.i32" => {
+                    self.umin_args(*f, args).is_some_and(|(x, y)| stable(x) && stable(y))
+                }
+                "dx.op.threadIdInGroup.i32"
+                | "dx.op.createHandleFromBinding"
+                | "dx.op.createHandleFromHeap"
+                | "dx.op.annotateHandle" => args.iter().copied().all(stable),
+                _ => false,
+            },
+            Op::Extract(V::Inst(j), lane) if *lane < 4 => {
+                let Op::Call(f, args) = &self.insts[*j as usize].op else { return false };
+                match self.funcs[*f as usize].name.as_str() {
+                    "dx.op.cbufferLoadLegacy.i32" => args.iter().copied().all(stable),
+                    // Raw buffers take an unused undef element offset. Only
+                    // lanes requested by the mask have a defined result.
+                    "dx.op.rawBufferLoad.i32" => {
+                        self.raw_load_mask(args).is_some_and(|mask| mask & (1 << lane) != 0)
+                            && self.is_undef(args[3])
+                            && stable(args[1])
+                            && stable(args[2])
+                            && stable(args[5])
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
     }
 
     fn is_pos_normal_f32_const(&self, v: V) -> bool {
@@ -3070,18 +3128,20 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
-        if !raw_buf_load_fn[*f as usize] || args.len() != 6 {
+        if !raw_buf_load_fn[*f as usize] {
             return None;
         }
-        if self.int_k(args[0]) != Some((32, 139)) {
+        let mask = self.raw_load_mask(args)?;
+        Some(((*f, args[1], args[2], args[3]), mask))
+    }
+
+    fn raw_load_mask(&self, args: &[V]) -> Option<u8> {
+        if args.len() != 6 || self.int_k(args[0]) != Some((32, 139)) {
             return None;
         }
         let (_, m) = self.int_k(args[4])?;
-        let m = m as u8;
-        if m == 0 || m > 15 {
-            return None;
-        }
-        Some(((*f, args[1], args[2], args[3]), m))
+        let mask = u8::try_from(m).ok()?;
+        (1..=15).contains(&mask).then_some(mask)
     }
 
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
@@ -11288,6 +11348,43 @@ mod legacy_mul_fold_tests {
         let (xi, _) = load_two_u32s(&mut s, b);
         let x = s.m.cast(b, Cast::Bitcast, xi, s.t.f32);
         assert!(s.m.legacy_product_is_exact(x, x, None));
+    }
+
+    #[test]
+    fn undef_select_keeps_the_legacy_square_guard() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let cond = s.m.undef(s.t.i1);
+        let pos = s.m.f32(0);
+        let neg = s.m.f32(0x8000_0000);
+        let x = s.m.select(b, cond, pos, neg);
+        let square = s.m.bin(b, Bin::Mul, x, x);
+        let half = s.m.f32(0.5f32.to_bits());
+        assert!(!s.m.legacy_product_is_exact(square, half, Some(square)));
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        assert!(!s.m.legacy_product_is_exact(sat, sat, None));
+        let out = emit_legacy_mul(&mut s, b, x, x);
+        sink_f32(&mut s, b, out);
+        s.m.terminate(b, Term::Ret);
+
+        // Independent choices of +0 and -0 multiply to -0, but both compare equal to zero.
+        s.m.optimise(FOLD | DEAD);
+        assert_eq!(count_selects(&s.m), 2, "both the sign choice and zero guard must survive");
+    }
+
+    #[test]
+    fn only_defined_raw_load_lanes_prove_a_square() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        for (addr, lane, expected) in [(zero, 0, true), (zero, 1, false), (undef, 0, false)] {
+            let load = s.raw_buffer_load_i32(b, h, addr, 1, 4, true);
+            let word = s.m.extract(b, load, lane);
+            let x = s.m.cast(b, Cast::Bitcast, word, s.t.f32);
+            assert_eq!(s.m.legacy_product_is_exact(x, x, None), expected, "{addr:?} lane {lane}");
+        }
     }
 
     #[test]
