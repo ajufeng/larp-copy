@@ -1814,9 +1814,13 @@ mod tests {
 
         // OFF succeeds, but ON fails. The generator is now off even though
         // transition returns None, so the off-metrics helper must clear stale report metrics.
-        let result = state.transition(true, 1, |enable, _| {
-            if enable { -1 } else { abi::RESULT_OK }
-        });
+        let result = state.transition(
+            true,
+            1,
+            |enable, _| {
+                if enable { -1 } else { abi::RESULT_OK }
+            },
+        );
         assert_eq!(result, None);
         assert!(!state.on);
         state.reset_metrics_if_off(&frame_multiplier, &quiet);
