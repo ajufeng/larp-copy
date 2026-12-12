@@ -1830,8 +1830,8 @@ struct ReleaseEntry {
 }
 
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate GPU/upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` or queued items over
+/// Admission charges currently held by `larp-reaper`; batches that
+/// would push charges over `REAPER_BYTE_BUDGET` or queued items over
 /// `REAPER_ENTRY_BUDGET` drop excess inline.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1845,6 +1845,10 @@ static REAPER_PENDING_TIMESTAMPS: Mutex<std::collections::VecDeque<(u64, std::ti
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 const REAPER_ENTRY_BUDGET: usize = 4096;
 const MIN_ENTRY_BYTES: usize = 4096;
+// Allow at most two 32-item descriptor bursts across queued and in-flight
+// work. Charging 1 MiB per unknown item against the same budget makes sized
+// work reduce that allowance too. This limits count, not physical allocation size.
+const UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReaperStats {
@@ -1859,10 +1863,8 @@ pub(crate) struct ReaperStats {
 #[inline]
 fn reaper_entry_charge(entries: usize, bytes: usize) -> (usize, usize) {
     let entries = entries.max(1);
-    // Unknown backing sizes cannot be bounded by a wrapper charge. Reject them
-    // on both admission paths, after the normal submission retirement fence.
     if bytes == 0 {
-        return (entries, usize::MAX);
+        return (entries, entries.saturating_mul(UNKNOWN_ENTRY_BYTES));
     }
     let min_bytes = entries.saturating_mul(MIN_ENTRY_BYTES);
     (entries, bytes.max(min_bytes))
@@ -2137,9 +2139,8 @@ fn bury_release_with(
         }
     }
     // Partial budget admission: offload entries that fit within remaining
-    // REAPER_ENTRY_BUDGET and REAPER_BYTE_BUDGET (charging MIN_ENTRY_BYTES
-    // per sized entry and rejecting unknown sizes) so oversized eviction bursts stay strictly
-    // bounded while dropping only over-budget excess inline.
+    // REAPER_ENTRY_BUDGET and REAPER_BYTE_BUDGET using the same per-item
+    // charges as the whole-batch path. Drop only over-budget excess inline.
     let mut offload = Vec::new();
     let mut inline = Vec::new();
     let mut rejected = Vec::new();
@@ -2201,13 +2202,13 @@ fn bury_release_with(
     release_done
 }
 
-/// Immediately offloads an already-settled release-only object to `larp-reaper`
+/// Immediately offloads an already-settled release-only batch to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
-pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
+pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
     if crate::perf_flags::opt_release_held()
         && let Some(tx) = reaper_tx()
     {
-        let (entries, charged_bytes) = reaper_entry_charge(1, bytes);
+        let (entries, charged_bytes) = reaper_entry_charge(object.len(), bytes);
         if entries <= REAPER_ENTRY_BUDGET && charged_bytes <= REAPER_BYTE_BUDGET {
             let entry = ReleaseEntry {
                 at: 0,
@@ -19206,6 +19207,56 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn reaper_unknown_batches_offload_until_shared_allowance_is_full() {
+        let _state = StateGuard::enter(490, 490);
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        STARTED.store(491, Ordering::SeqCst);
+        retire_release(
+            1,
+            GateDrop {
+                entered: entered.clone(),
+                release: release.clone(),
+            },
+        );
+        FINISHED.store(491, Ordering::SeqCst);
+        bury(491);
+        entered.wait();
+
+        // The in-flight gate leaves room for 63 unknown items. Capture all
+        // observations before unblocking the worker, then assert after drain.
+        let burst = Arc::new(AtomicUsize::new(0));
+        reap_now(0, (0..32).map(|_| CountDrop(burst.clone())).collect());
+        let fenced = Arc::new(AtomicUsize::new(0));
+        STARTED.store(492, Ordering::SeqCst);
+        for _ in 0..32 {
+            retire_release(0, CountDrop(fenced.clone()));
+        }
+        let before_fence = fenced.load(Ordering::SeqCst);
+        FINISHED.store(492, Ordering::SeqCst);
+        bury(492);
+        let overflow = Arc::new(AtomicUsize::new(0));
+        reap_now(0, vec![CountDrop(overflow.clone())]);
+        let stats = reaper_stats();
+        let inline = (
+            burst.load(Ordering::SeqCst),
+            fenced.load(Ordering::SeqCst),
+            overflow.load(Ordering::SeqCst),
+        );
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(before_fence, 0);
+        assert_eq!(inline, (0, 1, 1));
+        assert_eq!(stats.queued_entries, 64);
+        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + 63 * UNKNOWN_ENTRY_BYTES);
+        assert_eq!(burst.load(Ordering::SeqCst), 32);
+        assert_eq!(fenced.load(Ordering::SeqCst), 32);
+        assert_eq!(reaper_stats().accounted_bytes, 0);
+    }
+
+    #[test]
     fn reaper_zero_byte_batches_enforce_entry_and_byte_bounds() {
         let _state = StateGuard::enter(500, 500);
         wait_for_reaper_drained();
@@ -19228,19 +19279,6 @@ mod execute_own_retirement_tests {
         let stats_gate = reaper_stats();
         assert_eq!(stats_gate.queued_entries, 1);
         assert_eq!(stats_gate.accounted_bytes, MIN_ENTRY_BYTES);
-
-        // A blocked consumer must never retain unknown resources, even with
-        // room for more wrappers. The fence must still protect both payloads.
-        let unknown = Arc::new(AtomicUsize::new(0));
-        STARTED.store(502, Ordering::SeqCst);
-        for _ in 0..2 {
-            retire_release(0, (vec![0u8; REAPER_BYTE_BUDGET / 2 + 1], CountDrop(unknown.clone())));
-        }
-        assert_eq!(unknown.load(Ordering::SeqCst), 0);
-        FINISHED.store(502, Ordering::SeqCst);
-        bury(502);
-        assert_eq!(unknown.load(Ordering::SeqCst), 2);
-        assert_eq!(reaper_stats().queued_entries, 1);
 
         // 1. Large batch of individually sized wrappers: only
         //    `REAPER_ENTRY_BUDGET - 1` entries offload; overflow drops inline immediately.
