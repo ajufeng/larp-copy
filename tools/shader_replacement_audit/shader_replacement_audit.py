@@ -203,7 +203,17 @@ def _format_log(label: str, log: Optional[dict]) -> List[str]:
     return lines
 
 
-def format_report(report: dict) -> str:
+def _sidecar_detail_lines(label: str, summary: dict) -> List[str]:
+    """Return per-file sidecar lines only when --verbose is requested."""
+    lines: List[str] = []
+    for path in summary["dxil_without_interface"]:
+        lines.append("  {} DXIL has no .interface: {}".format(label, path))
+    for path in summary["orphan_interfaces"]:
+        lines.append("  {} orphan .interface: {}".format(label, path))
+    return lines
+
+
+def format_report(report: dict, *, verbose: bool = False) -> str:
     diff = report["diff"]
     lines = [
         "Shader replacement package comparison",
@@ -235,18 +245,18 @@ def format_report(report: dict) -> str:
                 orphan=len(summary["orphan_interfaces"]),
             )
         )
-        for path in summary["dxil_without_interface"]:
-            lines.append("  {} DXIL has no .interface: {}".format(label, path))
-        for path in summary["orphan_interfaces"]:
-            lines.append("  {} orphan .interface: {}".format(label, path))
+        if verbose:
+            lines.extend(_sidecar_detail_lines(label, summary))
 
-    for group, marker in (("added", "+"), ("removed", "-")):
-        for item in diff[group]:
-            lines.append(
-                "{} {} ({} bytes, sha256 {})".format(
-                    marker, item["path"], item["size"], item["sha256"]
+    # Only list added/removed files in verbose mode; summary counts suffice otherwise.
+    if verbose:
+        for group, marker in (("added", "+"), ("removed", "-")):
+            for item in diff[group]:
+                lines.append(
+                    "{} {} ({} bytes, sha256 {})".format(
+                        marker, item["path"], item["size"], item["sha256"]
+                    )
                 )
-            )
     for item in diff["changed"]:
         lines.append(
             "~ {} (old {} bytes, sha256 {} -> new {} bytes, sha256 {})".format(
@@ -272,6 +282,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--old-log", type=Path)
     parser.add_argument("--new-log", type=Path)
     parser.add_argument("--json", action="store_true", help="write the full report as JSON")
+    parser.add_argument("--verbose", action="store_true", help="list all added/removed files and per-file sidecar details")
     args = parser.parse_args(argv)
 
     try:
@@ -288,7 +299,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(format_report(report))
+        print(format_report(report, verbose=args.verbose))
     return 0
 
 

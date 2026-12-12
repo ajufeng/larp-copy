@@ -166,12 +166,17 @@ class SnapshotTests(unittest.TestCase):
         self.write(new, "changed.dxil", b"new-content")
         self.write(new, "added.dxil", b"new")
 
+        # Default output shows changed files but not added/removed.
         output = audit.format_report(audit.build_report(old, new))
-
-        self.assertIn("added.dxil (3 bytes, sha256 ", output)
-        self.assertIn("removed.interface (4 bytes, sha256 ", output)
         self.assertIn("changed.dxil (old 3 bytes, sha256 ", output)
         self.assertIn(" -> new 11 bytes, sha256 ", output)
+        self.assertNotIn("added.dxil (3 bytes, sha256 ", output)
+
+        # Verbose output includes added/removed details.
+        output_verbose = audit.format_report(audit.build_report(old, new), verbose=True)
+        self.assertIn("added.dxil (3 bytes, sha256 ", output_verbose)
+        self.assertIn("removed.interface (4 bytes, sha256 ", output_verbose)
+        self.assertIn("changed.dxil (old 3 bytes, sha256 ", output_verbose)
 
     def test_cli_rejects_missing_directory(self):
         result = subprocess.run(
